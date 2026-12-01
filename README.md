@@ -12,6 +12,12 @@
 
 `zero-rans` pairs a unified **`ZRANS`** engine (`src/zrans/`, `5,398` LOC, `0` floats, `0` external crates, `#![forbid(unsafe_code)]` by default, canonical `MAGIC_ZRANS = *b"ZRANS"` alpha `v0` framing) with L1/L2-tiled multi-core block framing (`BRP2`), AMD Zen 1..5 microarchitecture tuning, and planar `YUV420p` video residual coding.
 
+![zero-rans (ZRANS) Architecture Overview: One Pure-Integer Codec for Live Tunnels and Deep Archives](assets/zrans_what_it_does.svg)
+
+![ZRANS vs xz -9 20/20 Lossless Compression Sweep and Throughput Comparison](assets/zrans_vs_xz9_sweep.svg)
+
+![ZRANS Stateful Cross-Packet Tunnel Performance and Formally Verified Bare-Metal Kernels](assets/zrans_tunnel_and_kernels.svg)
+
 - **Single unified wire format (`MAGIC_ZRANS = *b"ZRANS"`):** One codec family spans sub-microsecond packet pass-through, `366.9 MB/s` stateful cross-packet tunnels (`71.3%` app savings), and `MaxRatio` streams that beat `xz -9` on **20/20** workloads (`0` stride hints) including unseen `SQLite3`, `WASM32`, `ARM64`, and `x86_64` ELF binaries.
 - **Pure integer, `#![no_std]` + `alloc`, fail-closed:** Zero floating-point arithmetic in `src/zrans/`, zero external crates (`Cargo.lock` `"source ="` count `== 0`), deterministic bounded decoding, and atomic rollback on malformed or truncated frames.
 - **Static verification & direct SIMD codegen:** Built to pair with [`zero-check`](https://github.com/blindlabs-ai/zero-check) (`--prove-fns`, `--kernel-strict`, `--ntf1`) and [`zero-cc`](https://github.com/blindlabs-ai/zero-cc) (direct `ELF64` AVX2 and `0`-import `WASM32+SIMD128` compilation via opt-in `--features zero-cc-native`).

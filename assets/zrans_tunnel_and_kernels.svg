@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 410" width="1160" height="410">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#090f1d"/>
+    <stop offset="100%" stop-color="#111827"/>
+  </linearGradient>
+  <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#06b6d4"/>
+    <stop offset="100%" stop-color="#38bdf8"/>
+  </linearGradient>
+  <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#10b981"/>
+    <stop offset="100%" stop-color="#34d399"/>
+  </linearGradient>
+  <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#f59e0b"/>
+    <stop offset="100%" stop-color="#fbbf24"/>
+  </linearGradient>
+  <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#7c3aed"/>
+    <stop offset="100%" stop-color="#a78bfa"/>
+  </linearGradient>
+  <marker id="arrowDown" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+    <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+  </marker>
+</defs>
+
+<rect width="1160" height="410" rx="14" fill="url(#bg)"/>
+<rect x="1" y="1" width="1158" height="408" rx="13" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+<!-- Header -->
+<text x="32" y="38" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="700">Live Stateful Tunnel Performance &amp; Formally Verified Bare-Metal Kernels</text>
+<text x="32" y="61" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">16 MiB 70/20/10 mixed tunnel stream (left)  |  zero-check symbolic proofs + zero-cc direct AVX2 &amp; WASM32 codegen (right)</text>
+
+<!-- LEFT PANEL: STATEFUL TUNNEL -->
+<rect x="28" y="80" width="564" height="304" rx="11" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+<text x="48" y="108" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15.5" font-weight="700">Stateful Cross-Packet Tunnel (64 KiB Lockstep Dict)</text>
+<text x="48" y="127" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">0 B wire frequency-table overhead | atomic rollback on corrupt/truncated frames</text>
+
+<!-- App Savings -->
+<text x="48" y="158" fill="#cbd5e1" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700">App Payload Saved (%)</text>
+
+<text x="48" y="183" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Stateless VpnFast</text>
+<rect x="210" y="169" width="280" height="19" rx="4" fill="#1e293b"/>
+<rect x="210" y="169" width="120" height="19" rx="4" fill="#475569"/>
+<text x="500" y="183" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">42.8%</text>
+
+<text x="48" y="213" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">Stateful Tunnel</text>
+<rect x="210" y="199" width="280" height="19" rx="4" fill="#1e293b"/>
+<rect x="210" y="199" width="200" height="19" rx="4" fill="url(#emeraldGrad)"/>
+<text x="218" y="212" fill="#022c22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">+28.5 pp over stateless</text>
+<text x="500" y="213" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">71.3%</text>
+
+<!-- Throughput -->
+<text x="48" y="249" fill="#cbd5e1" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="700">Tunnel Throughput (MB/s)</text>
+
+<text x="48" y="274" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">Encode (Stateful)</text>
+<rect x="210" y="260" width="280" height="19" rx="4" fill="#1e293b"/>
+<rect x="210" y="260" width="107" height="19" rx="4" fill="url(#cyanGrad)"/>
+<text x="500" y="274" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">366.9</text>
+
+<text x="48" y="304" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">Decode (Stateful)</text>
+<rect x="210" y="290" width="280" height="19" rx="4" fill="#1e293b"/>
+<rect x="210" y="290" width="280" height="19" rx="4" fill="url(#cyanGrad)"/>
+<text x="500" y="304" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">961.3</text>
+
+<!-- Bottom 3 pills in Left Panel -->
+<rect x="48" y="328" width="164" height="40" rx="7" fill="#090f1d" stroke="#1e293b" stroke-width="1.2"/>
+<text x="130" y="345" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">0.230 us</text>
+<text x="130" y="360" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">4K-Direct bypass</text>
+
+<rect x="224" y="328" width="164" height="40" rx="7" fill="#090f1d" stroke="#1e293b" stroke-width="1.2"/>
+<text x="306" y="345" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">0 B evicted</text>
+<text x="306" y="360" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">History preserved</text>
+
+<rect x="400" y="328" width="172" height="40" rx="7" fill="#090f1d" stroke="#1e293b" stroke-width="1.2"/>
+<text x="486" y="345" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">0.00-0.06 pp</text>
+<text x="486" y="360" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">4096-&gt;4097 B cliff</text>
+
+<!-- RIGHT PANEL: FORMAL PROOFS + ZERO-CC CODEGEN -->
+<rect x="612" y="80" width="520" height="304" rx="11" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+<text x="632" y="108" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15.5" font-weight="700">Formal Verification &amp; Direct Silicon Targets</text>
+<text x="632" y="127" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">src/zrans/kernels.rs: 6 pure-integer 8-lane SIMD kernels</text>
+
+<!-- Step 1 -->
+<rect x="632" y="142" width="480" height="58" rx="8" fill="#090f1d" stroke="#334155" stroke-width="1.4"/>
+<rect x="632" y="142" width="6" height="58" rx="3" fill="url(#violetGrad)"/>
+<text x="650" y="164" fill="#c4b5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">1. Pure Rust Source (#![forbid(unsafe_code)])</text>
+<text x="650" y="185" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10">paeth_pred8, sub/add_mod256_8, diff_abs_sum8, rans_renorm8, bwt_lf8</text>
+
+<line x1="872" y1="200" x2="872" y2="216" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrowDown)"/>
+
+<!-- Step 2 -->
+<rect x="632" y="220" width="480" height="58" rx="8" fill="#090f1d" stroke="#059669" stroke-width="1.4"/>
+<rect x="632" y="220" width="6" height="58" rx="3" fill="url(#emeraldGrad)"/>
+<text x="650" y="242" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">2. zero-check Symbolic Prover: 6/6 Proven in 2.42 ms</text>
+<text x="650" y="263" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">11/11 gauntlet  |  0 div  |  0 panics  |  0 out-of-bounds  |  0 warnings</text>
+
+<line x1="872" y1="278" x2="872" y2="294" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrowDown)"/>
+
+<!-- Step 3: Two Target Cards -->
+<rect x="632" y="298" width="232" height="70" rx="8" fill="#090f1d" stroke="#0891b2" stroke-width="1.4"/>
+<text x="646" y="320" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">x86_64 AVX2 (ELF64)</text>
+<text x="646" y="339" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">6/6 kernels: 0 spills</text>
+<text x="646" y="356" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">0 div/idiv | 0 rsp refs</text>
+
+<rect x="880" y="298" width="232" height="70" rx="8" fill="#090f1d" stroke="#d97706" stroke-width="1.4"/>
+<text x="894" y="320" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">WASM32 + SIMD128</text>
+<text x="894" y="339" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">10,594 B | 0 imports</text>
+<text x="894" y="356" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">Bit-exact Node v22 parity</text>
+</svg>

@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 500" width="1160" height="500">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#090f1d"/>
+    <stop offset="100%" stop-color="#111827"/>
+  </linearGradient>
+  <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#10b981"/>
+    <stop offset="100%" stop-color="#34d399"/>
+  </linearGradient>
+  <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#06b6d4"/>
+    <stop offset="100%" stop-color="#38bdf8"/>
+  </linearGradient>
+  <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#475569"/>
+    <stop offset="100%" stop-color="#64748b"/>
+  </linearGradient>
+</defs>
+
+<rect width="1160" height="500" rx="14" fill="url(#bg)"/>
+<rect x="1" y="1" width="1158" height="498" rx="13" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+<!-- Header -->
+<text x="32" y="38" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="700">Smaller Than xz -9 Across 20/20 Lossless Workloads (Zero Hints)</text>
+<text x="32" y="61" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">Compressed size relative to xz -9 (100% dashed line = xz -9; shorter green bar = smaller file)  |  Bit-exact verified</text>
+
+<!-- LEFT PANEL: SIZE VS XZ-9 -->
+<rect x="28" y="80" width="654" height="394" rx="11" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+<text x="48" y="108" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="700">Compressed Size vs xz -9 (Lower is Better)</text>
+<text x="48" y="127" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Cyan: Auto 2D/Columnar filter  |  Emerald: SA-IS BWT / Optimal BT4 LZ + ISA filters</text>
+
+<!-- Scale: bar x0 = 236, width_100pct = 310 (x=546 is 100% xz-9) -->
+<line x1="236" y1="142" x2="236" y2="444" stroke="#334155" stroke-width="1"/>
+<line x1="391" y1="142" x2="391" y2="444" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4"/>
+<line x1="546" y1="142" x2="546" y2="444" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="5,4"/>
+<text x="236" y="460" text-anchor="middle" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">0%</text>
+<text x="391" y="460" text-anchor="middle" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">50%</text>
+<text x="546" y="460" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">100% (xz -9)</text>
+
+<!-- Row 1: 32 B Columnar: 5980 / 11320 = 52.8% -> w=164 -->
+<text x="48" y="164" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">32 B Columnar</text>
+<rect x="236" y="150" width="310" height="19" rx="4" fill="#1e293b"/>
+<rect x="236" y="150" width="164" height="19" rx="4" fill="url(#cyanGrad)"/>
+<text x="408" y="164" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">5,980 B</text>
+<text x="560" y="164" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">-47.2%</text>
+
+<!-- Row 2: 2D UI Stream: 5475 / 7744 = 70.7% -> w=219 -->
+<text x="48" y="198" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">2D UI Stream (256x256)</text>
+<rect x="236" y="184" width="310" height="19" rx="4" fill="#1e293b"/>
+<rect x="236" y="184" width="219" height="19" rx="4" fill="url(#cyanGrad)"/>
+<text x="463" y="198" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">5,475 B</text>
+<text x="560" y="198" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">-29.3%</text>
+
+<!-- Row 3: /usr/bin/git ELF: 392189 / 459484 = 85.4% -> w=265 -->
+<text x="48" y="232" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">/usr/bin/git (x86_64)</text>
+<rect x="236" y="218" width="310" height="19" rx="4" fill="#1e293b"/>
+<rect x="236" y="218" width="265" height="19" rx="4" fill="url(#emeraldGrad)"/>
+<text x="244" y="231" fill="#022c22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">392 KB vs 459 KB</text>
+<text x="560" y="232" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">-14.6% (-67 KB)</text>
+
+<!-- Row 4: 1200 B Wide: 4176 / 4412 = 94.7% -> w=293 -->
+<text x="48" y="266" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">1,200 B Wide Telemetry</text>
+<rect x="236" y="252" width="310" height="19" rx="4" fill="#1e293b"/>
+<rect x="236" y="252" width="293" height="19" rx="4" fill="url(#emeraldGrad)"/>
+<text x="244" y="265" fill="#022c22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">4,176 B vs 4,412 B</text>
+<text x="560" y="266" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">-5.3%</text>
+
+<!-- Row 5: ARM64 libstd.so: 324485 / 338644 = 95.8% -> w=297 -->
+<text x="48" y="300" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">aarch64 libstd (ARM64)</text>
+<rect x="236" y="286" width="310" height="19" rx="4" fill="#1e293b"/>
+<rect x="236" y="286" width="297" height="19" rx="4" fill="url(#emeraldGrad)"/>
+<text x="244" y="299" fill="#022c22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">324 KB vs 339 KB</text>
+<text x="560" y="300" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">-4.2% (-14 KB)</text>
+
+<!-- Row 6: zero-cc ELF: 971840 / 1005320 = 96.7% -> w=300 -->
+<text x="48" y="334" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">zero-cc ELF (3.6 MiB)</text>
+<rect x="236" y="320" width="310" height="19" rx="4" fill="#1e293b"/>
+<rect x="236" y="320" width="300" height="19" rx="4" fill="url(#emeraldGrad)"/>
+<text x="244" y="333" fill="#022c22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">972 KB vs 1,005 KB</text>
+<text x="560" y="334" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">-3.3% (-33 KB)</text>
+
+<!-- Row 7: WASM32 binary: 30909 / 31312 = 98.7% -> w=306 -->
+<text x="48" y="368" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">WASM32 Module</text>
+<rect x="236" y="354" width="310" height="19" rx="4" fill="#1e293b"/>
+<rect x="236" y="354" width="306" height="19" rx="4" fill="url(#emeraldGrad)"/>
+<text x="244" y="367" fill="#022c22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">30,909 B vs 31,312 B</text>
+<text x="560" y="368" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">-1.3%</text>
+
+<!-- Row 8: SQLite 3 DB: 82545 / 83320 = 99.1% -> w=307 -->
+<text x="48" y="402" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">SQLite 3 B-Tree DB</text>
+<rect x="236" y="388" width="310" height="19" rx="4" fill="#1e293b"/>
+<rect x="236" y="388" width="307" height="19" rx="4" fill="url(#emeraldGrad)"/>
+<text x="244" y="401" fill="#022c22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">82,545 B vs 83,320 B</text>
+<text x="560" y="402" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">-0.9%</text>
+
+<!-- Row 9: Rust Source 2.95 MiB: 532129 / 536888 = 99.1% -> w=307 -->
+<text x="48" y="436" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">Rust Source (2.95 MiB)</text>
+<rect x="236" y="422" width="310" height="19" rx="4" fill="#1e293b"/>
+<rect x="236" y="422" width="307" height="19" rx="4" fill="url(#emeraldGrad)"/>
+<text x="244" y="435" fill="#022c22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700">532 KB vs 537 KB</text>
+<text x="560" y="436" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">-0.9% (5.6x)</text>
+
+<!-- RIGHT TOP PANEL: COMBINED UNSEEN HELD-OUT (4.76 MiB) -->
+<rect x="702" y="80" width="430" height="186" rx="11" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+<text x="722" y="108" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="700">Unseen Held-Out Total (4.76 MiB, 6/6)</text>
+<text x="722" y="127" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Markdown, C/Web, SQLite, WASM32, ARM64, x86_64 ELF</text>
+
+<text x="722" y="156" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">ZRANS MaxRatio</text>
+<rect x="722" y="164" width="340" height="22" rx="5" fill="#1e293b"/>
+<rect x="722" y="164" width="292" height="22" rx="5" fill="url(#emeraldGrad)"/>
+<text x="732" y="179" fill="#022c22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">1,015,754 B  (-7.56% / -83,130 B)</text>
+
+<text x="722" y="210" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">xz -9 (baseline)</text>
+<rect x="722" y="218" width="340" height="22" rx="5" fill="#1e293b"/>
+<rect x="722" y="218" width="316" height="22" rx="5" fill="url(#slateGrad)"/>
+<text x="732" y="233" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">1,098,884 B</text>
+
+<!-- RIGHT BOTTOM PANEL: SPEED ADVANTAGE -->
+<rect x="702" y="284" width="430" height="190" rx="11" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+<text x="722" y="312" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15" font-weight="700">Faster While Compressing Tighter</text>
+<text x="722" y="331" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Encode throughput on 2.95 MiB Rust source (Higher is Better)</text>
+
+<text x="722" y="362" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">ZRANS MaxRatio (532,129 B)</text>
+<rect x="722" y="370" width="310" height="22" rx="5" fill="#1e293b"/>
+<rect x="722" y="370" width="290" height="22" rx="5" fill="url(#cyanGrad)"/>
+<text x="1040" y="386" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">15.6 MB/s</text>
+
+<text x="722" y="414" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">xz -9 (536,888 B)</text>
+<rect x="722" y="422" width="310" height="22" rx="5" fill="#1e293b"/>
+<rect x="722" y="422" width="52" height="22" rx="5" fill="url(#slateGrad)"/>
+<text x="782" y="438" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">2.8 MB/s  (ZRANS is 5.6x faster)</text>
+
+<text x="722" y="462" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">1024x1024 UI: 431.6 vs 12.9 MB/s (33.5x faster, 552 B)</text>
+</svg>
