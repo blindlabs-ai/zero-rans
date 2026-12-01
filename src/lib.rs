@@ -97,6 +97,7 @@ pub mod socket_lz2d;
 pub mod socket_rans;
 pub mod video;
 mod wire;
+pub mod zrans;
 
 pub use adaptive_stream::{
     AdaptivePrior256, AdaptiveStreamConfig, AdaptiveStreamDecoder, AdaptiveStreamEncoder,
