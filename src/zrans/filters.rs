@@ -77,25 +77,7 @@ fn diff_abs_sum_slice(cur: &[u8], prev: &[u8]) -> u64 {
 
 /// Ultra-fast (`< 1 us`) detector for encrypted/compressed VPN packets (`256 B..64 KiB`).
 pub fn is_incompressible_fast(src: &[u8]) -> bool {
-    let n = src.len();
-    if n < 256 { return false; }
-    let (pairs, step, td, tsd, tsame) = if n >= 512 {
-        (256usize, (((n - 2) >> 8).saturating_sub(1) | 1).max(1), 200u32, 34usize, 12usize)
-    } else {
-        (128usize, (n >> 7).max(1), 145u32, 18usize, 8usize)
-    };
-    let (mut seen, mut sd, mut same_d, mut prev_d, mut p) = ([0u64; 4], 0usize, 0usize, 0u8, 0usize);
-    for _ in 0..pairs {
-        let (a, b) = (src[p], src[p + 1]);
-        let d = b.wrapping_sub(a);
-        seen[(a >> 6) as usize] |= 1u64 << (a & 63);
-        seen[(b >> 6) as usize] |= 1u64 << (b & 63);
-        sd += usize::from(d <= 8 || d >= 248);
-        same_d += usize::from(d == prev_d);
-        prev_d = d;
-        p += step;
-    }
-    seen.iter().map(|w| w.count_ones()).sum::<u32>() >= td && sd <= tsd && same_d <= tsame
+    crate::socket_lz2d::is_l1d_incompressible(src)
 }
 
 /// Fast stride-entropy probe returning `(filter_tag, stride, best_h0_q16)` with zero `/` or `%`.
