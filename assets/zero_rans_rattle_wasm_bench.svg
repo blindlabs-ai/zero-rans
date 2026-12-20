@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 470" width="1160" height="470">
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#090f1d"/>
+    <stop offset="100%" stop-color="#111827"/>
+  </linearGradient>
+  <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#06b6d4"/>
+    <stop offset="100%" stop-color="#38bdf8"/>
+  </linearGradient>
+  <linearGradient id="emeraldGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#10b981"/>
+    <stop offset="100%" stop-color="#34d399"/>
+  </linearGradient>
+  <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#f59e0b"/>
+    <stop offset="100%" stop-color="#fbbf24"/>
+  </linearGradient>
+  <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#7c3aed"/>
+    <stop offset="100%" stop-color="#a78bfa"/>
+  </linearGradient>
+</defs>
+
+<rect width="1160" height="470" rx="14" fill="url(#bg)"/>
+<rect x="1" y="1" width="1158" height="468" rx="13" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+
+<!-- Header -->
+<text x="32" y="38" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="21.5" font-weight="700">zero-rans Rattle Wasm32 Clients &amp; zero --perf Self-Optimization</text>
+<text x="32" y="60" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">7-crate zero-rans-rattle (0 imports Wasm32)  |  blindlive-codec-rattle (ABI v1)  |  zero --perf loop div/mod elimination</text>
+
+<!-- LEFT PANEL: zero_rans_rattle.wasm -->
+<rect x="28" y="78" width="544" height="278" rx="11" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+<text x="48" y="106" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15.5" font-weight="700">zero_rans_rattle.wasm (76.5 KB | 0 Imports)</text>
+<text x="48" y="124" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">76,510 B | Node v22.17.0 | 21/21 smoke PASS | log-scale ratio</text>
+
+<!-- Row 1: ohlcv_64k / lz2d (851.12x) -->
+<text x="48" y="156" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">ohlcv_64k / lz2d</text>
+<rect x="206" y="142" width="248" height="18" rx="4" fill="#1e293b"/>
+<rect x="206" y="142" width="248" height="18" rx="4" fill="url(#emeraldGrad)"/>
+<text x="214" y="155" fill="#022c22" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" font-weight="700">65,536 B -&gt; 77 B</text>
+<text x="462" y="156" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">851.12x</text>
+
+<!-- Row 2: ohlcv_64k / bwt (500.27x) -->
+<text x="48" y="185" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">ohlcv_64k / bwt</text>
+<rect x="206" y="171" width="248" height="18" rx="4" fill="#1e293b"/>
+<rect x="206" y="171" width="228" height="18" rx="4" fill="url(#cyanGrad)"/>
+<text x="214" y="184" fill="#082f49" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" font-weight="700">65,536 B -&gt; 131 B</text>
+<text x="462" y="185" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">500.27x</text>
+
+<!-- Row 3: grid_64k / lz2d (132.40x) -->
+<text x="48" y="214" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">grid_64k / lz2d</text>
+<rect x="206" y="200" width="248" height="18" rx="4" fill="#1e293b"/>
+<rect x="206" y="200" width="180" height="18" rx="4" fill="url(#cyanGrad)"/>
+<text x="214" y="213" fill="#082f49" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" font-weight="700">65,536 B -&gt; 495 B</text>
+<text x="462" y="214" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">132.40x</text>
+
+<!-- Row 4: blindlive_tile / bwt (19.44x) -->
+<text x="48" y="243" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">blindlive_tile/bwt</text>
+<rect x="206" y="229" width="248" height="18" rx="4" fill="#1e293b"/>
+<rect x="206" y="229" width="109" height="18" rx="4" fill="url(#violetGrad)"/>
+<text x="322" y="242" fill="#c4b5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">16,384 -&gt; 843 B</text>
+<text x="462" y="243" fill="#c4b5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">19.44x</text>
+
+<!-- Row 5: zero_ui_512 / bwt (7.27x) -->
+<text x="48" y="272" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">zero_ui_512 / bwt</text>
+<rect x="206" y="258" width="248" height="18" rx="4" fill="#1e293b"/>
+<rect x="206" y="258" width="73" height="18" rx="4" fill="url(#violetGrad)"/>
+<text x="286" y="271" fill="#c4b5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">16,384 -&gt; 2,254 B</text>
+<text x="462" y="272" fill="#c4b5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">7.27x</text>
+
+<!-- Left Bottom 3 Stat Pills -->
+<rect x="48" y="294" width="160" height="46" rx="7" fill="#090f1d" stroke="#059669" stroke-width="1.2"/>
+<text x="128" y="313" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">12.83 GB/s</text>
+<text x="128" y="330" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8">Peak LZ2D dec (V8 7.71)</text>
+
+<rect x="220" y="294" width="160" height="46" rx="7" fill="#090f1d" stroke="#0891b2" stroke-width="1.2"/>
+<text x="300" y="313" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">613.9 MB/s</text>
+<text x="300" y="330" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8">OHLCV 64K LZ2D enc</text>
+
+<rect x="392" y="294" width="160" height="46" rx="7" fill="#090f1d" stroke="#334155" stroke-width="1.2"/>
+<text x="472" y="313" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">4.27 - 4.47x</text>
+<text x="472" y="330" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8">MsgPack / JSON LZ2D</text>
+
+<!-- RIGHT PANEL: blindlive_codec.wasm -->
+<rect x="588" y="78" width="544" height="278" rx="11" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
+<text x="608" y="106" fill="#f1f5f9" font-family="ui-sans-serif, system-ui, sans-serif" font-size="15.5" font-weight="700">blindlive_codec.wasm (85.3 KB | ABI v1)</text>
+<text x="608" y="124" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">85,325 B | 0 imports | 64x64 RGBA &amp; plane | 10/10 reject</text>
+
+<!-- Row 1: rgba_64x64 / Paeth (95.26x) -->
+<text x="608" y="156" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">rgba_64x64 / Paeth</text>
+<rect x="772" y="142" width="248" height="18" rx="4" fill="#1e293b"/>
+<rect x="772" y="142" width="248" height="18" rx="4" fill="url(#amberGrad)"/>
+<text x="780" y="155" fill="#451a03" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2" font-weight="700">16,384 B -&gt; 172 B (lz2d)</text>
+<text x="1028" y="156" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">95.26x</text>
+
+<!-- Row 2: rgba_64x64 / TemporalPrev (46.41x) -->
+<text x="608" y="185" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">rgba_64x64 / Temp</text>
+<rect x="772" y="171" width="248" height="18" rx="4" fill="#1e293b"/>
+<rect x="772" y="171" width="121" height="18" rx="4" fill="url(#emeraldGrad)"/>
+<text x="900" y="184" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">16,384 -&gt; 353 B</text>
+<text x="1028" y="185" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">46.41x</text>
+
+<!-- Row 3: rgba_64x64 / Up (38.92x) -->
+<text x="608" y="214" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">rgba_64x64 / Up</text>
+<rect x="772" y="200" width="248" height="18" rx="4" fill="#1e293b"/>
+<rect x="772" y="200" width="101" height="18" rx="4" fill="url(#cyanGrad)"/>
+<text x="880" y="213" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">16,384 -&gt; 421 B</text>
+<text x="1028" y="214" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">38.92x</text>
+
+<!-- Row 4: plane_64x64 / TemporalPrev (24.67x) -->
+<text x="608" y="243" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">plane_64x64 / Temp</text>
+<rect x="772" y="229" width="248" height="18" rx="4" fill="#1e293b"/>
+<rect x="772" y="229" width="64" height="18" rx="4" fill="url(#violetGrad)"/>
+<text x="844" y="242" fill="#c4b5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">4,096 -&gt; 166 B</text>
+<text x="1028" y="243" fill="#c4b5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">24.67x</text>
+
+<!-- Row 5: rgba_64x64 / Left (20.13x) -->
+<text x="608" y="272" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">rgba_64x64 / Left</text>
+<rect x="772" y="258" width="248" height="18" rx="4" fill="#1e293b"/>
+<rect x="772" y="258" width="52" height="18" rx="4" fill="url(#cyanGrad)"/>
+<text x="832" y="271" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">16,384 -&gt; 814 B</text>
+<text x="1028" y="272" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">20.13x</text>
+
+<!-- Right Bottom 3 Stat Pills -->
+<rect x="608" y="294" width="160" height="46" rx="7" fill="#090f1d" stroke="#d97706" stroke-width="1.2"/>
+<text x="688" y="313" text-anchor="middle" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">0.187 ms</text>
+<text x="688" y="330" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8">Paeth 64x64 decode</text>
+
+<rect x="780" y="294" width="160" height="46" rx="7" fill="#090f1d" stroke="#059669" stroke-width="1.2"/>
+<text x="860" y="313" text-anchor="middle" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">10 / 10 PASS</text>
+<text x="860" y="330" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8">Fail-closed rejections</text>
+
+<rect x="952" y="294" width="160" height="46" rx="7" fill="#090f1d" stroke="#334155" stroke-width="1.2"/>
+<text x="1032" y="313" text-anchor="middle" fill="#38bdf8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">0 Imports</text>
+<text x="1032" y="330" text-anchor="middle" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.8">Pure linear memory</text>
+
+<!-- BOTTOM STRIP: Rattle 7-crate workspace + zero-perf self-optimization -->
+<rect x="28" y="372" width="544" height="74" rx="10" fill="#0f172a" stroke="#334155" stroke-width="1.4"/>
+<rect x="28" y="372" width="6" height="74" rx="3" fill="url(#violetGrad)"/>
+<text x="48" y="395" fill="#c4b5fd" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">zero-rans-rattle (7 Verified .rt Crates | proved = True)</text>
+<text x="48" y="414" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8">rans8 | lz_wire | o1_rans | bwt_stride | socket_lz2d | video_res | codec</text>
+<text x="48" y="432" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">0 unsafe in src/ | pure std.* AnTT | Z3 4.15.1 QF_BV TV | 92.90 GB/s Avx2ByteSum</text>
+
+<rect x="588" y="372" width="544" height="74" rx="10" fill="#0f172a" stroke="#059669" stroke-width="1.4"/>
+<rect x="588" y="372" width="6" height="74" rx="3" fill="url(#emeraldGrad)"/>
+<text x="608" y="395" fill="#34d399" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">zero --perf Self-Optimization (src/ Hot Loops)</text>
+<text x="608" y="414" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.8">idct8_odd_scale4_core: Q46 Barrett | classify_max_ratio: hoisted /7</text>
+<text x="608" y="432" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.2">perf_findings: 4 -&gt; 2 | PERF-04 medium: 2 -&gt; 0 | penalty: 680c -&gt; 440c (-240c)</text>
+</svg>

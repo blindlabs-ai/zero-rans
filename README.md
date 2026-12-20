@@ -18,6 +18,8 @@
 
 ![ZRANS Stateful Cross-Packet Tunnel Performance and Formally Verified Bare-Metal Kernels](assets/zrans_tunnel_and_kernels.svg)
 
+![zero-rans Rattle Wasm32 Clients and zero --perf Self-Optimization](assets/zero_rans_rattle_wasm_bench.svg)
+
 - **Single unified wire format (`MAGIC_ZRANS = *b"ZRANS"`):** One codec family spans sub-microsecond packet pass-through, `366.9 MB/s` stateful cross-packet tunnels (`71.3%` app savings), and `MaxRatio` streams that beat `xz -9` on **20/20** workloads (`0` stride hints) including unseen `SQLite3`, `WASM32`, `ARM64`, and `x86_64` ELF binaries.
 - **Pure integer, `#![no_std]` + `alloc`, fail-closed:** Zero floating-point arithmetic in `src/zrans/`, zero external crates (`Cargo.lock` `"source ="` count `== 0`), deterministic bounded decoding, and atomic rollback on malformed or truncated frames.
 - **Static verification & direct SIMD codegen:** Built to pair with [`zero-check`](https://github.com/blindlabs-ai/zero-check) (`--prove-fns`, `--kernel-strict`, `--ntf1`) and [`zero-cc`](https://github.com/blindlabs-ai/zero-cc) (direct `ELF64` AVX2 and `0`-import `WASM32+SIMD128` compilation via opt-in `--features zero-cc-native`).
@@ -118,6 +120,14 @@ Measured on a `16 MiB` `70/20/10` mixed-traffic packet stream (`examples/zrans_b
    - `build.rs` compiles and links `src/socket_kernels.rs` AVX2 kernels automatically, and `src/zrans/zcc_ffi.rs` exposes the `ZCC_BATCH_LANES = 1024` batched FFI bridge for `src/zrans/kernels.rs` (`6/6` `0`-spill kernels). Default builds remain `100%` `#![forbid(unsafe_code)]` with `0` external crates.
 3. **Kani Bounded Model Checking (`#[cfg(kani)]` in `src/lib.rs`):**
    - Formal proofs for branchless rANS reciprocal multiplication, bijection roundtrip, zig-zag encoding, canonical varint parsing, and `4x4` integer DCT overflow freedom.
+4. **Rattle `.rt` Port (`zero-rans-rattle`), Zero-Import Wasm32 Clients & `zero --perf` Self-Optimization:**
+   - **7-Crate Rattle Workspace (`../zero-rans-rattle`, `proved = True`):** Ports `rans8`, `lz_wire`, `o1_rans`, `bwt_stride`, `socket_lz2d`, `video_res`, and `codec` into `#![dialect(Rust)]` `.rt` sources (`0` non-comment `unsafe` in `src/`, `0` clamp calls, every file `< 40 KiB`), dual-compiled cleanly across Rust editions `2021` and `2024` (`0` warnings) with pure `std.*` AnTT proofs and Z3 `4.15.1` `QF_BV` translation validation (`Avx2ByteSum` `92.90 GB/s`, `Avx2PopcntCsa` `50.02x`).
+   - **Zero-Import Wasm32 Clients (Node `v22.17.0`):**
+     - `zero_rans_rattle.wasm` (`76,510 B` / `76.5 KB`, `0` imports, `21/21` client smoke checks pass): `ohlcv_64k / lz2d` `65,536 -> 77 B` (**`851.12x`**, `613.94 MB/s` enc, `5,562.63 MB/s` dec live V8; peak `12.83 GB/s` LZ2D dec receipt), `ohlcv_64k / bwt` `65,536 -> 131 B` (`500.27x`), `grid_64k / lz2d` `65,536 -> 495 B` (`132.40x`, `7,711.06 MB/s` dec), `markov_64k / o1` `65,536 -> 15,527 B` (`4.22x`), `blindcall_json_sig / lz2d` `4.47x`, `blindchat_msgpack_sig / lz2d` `4.27x`, `blindlive_tile_64x64 / bwt` `19.44x`, `zero_ui_telemetry_512 / bwt` `7.27x`.
+     - `blindlive_codec.wasm` (`85,325 B` / `85.3 KB`, `0` imports, `ABI v1`, `10/10` fail-closed rejections): `rgba_64x64 / Paeth` `16,384 -> 172 B` (**`95.26x`**, `0.843 ms` enc, `0.187 ms` dec), `rgba_64x64 / TemporalPrev` `46.41x`, `rgba_64x64 / Up` `38.92x`, `plane_64x64 / TemporalPrev` `24.67x`, `rgba_64x64 / Left` `20.13x`.
+   - **`zero --perf` Loop Optimization (`src/`):** Eliminated both `[PERF-04 medium]` runtime non-power-of-2 divisions inside loops while preserving 100% bit-exact parity (`perf_findings: 4 -> 2`, penalty `680c -> 440c`, `-240c`):
+     - `src/residual.rs` (`idct8_odd_scale4_core`): replaced `/ 289` with exact Q46 Barrett reciprocal (`RECIP_289_Q46 = 243_490_464_283u128`, error term `e = 123`, exact for all `raw: i32`).
+     - `src/zrans/dispatch.rs` (`classify_max_ratio`): hoisted `q = span / 7; r = span - q * 7;` out of the 8-window sampler loop with overflow-free Bresenham stepping.
 
 ---
 

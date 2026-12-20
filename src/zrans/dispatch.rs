@@ -110,9 +110,19 @@ pub fn classify_max_ratio(src: &[u8]) -> MaxDispatch {
     let mut stack_buf = [0u8; SAMPLE_CAP];
     let smp: &[u8] = if src.len() <= SAMPLE_CAP { src } else {
         let span = src.len() - WIN_LEN;
+        let q = span / 7;
+        let r = span - q * 7;
+        let (mut off, mut rem) = (0usize, 0usize);
         for w in 0..8usize {
-            let off = (w * span) / 7;
             stack_buf[w * WIN_LEN..(w + 1) * WIN_LEN].copy_from_slice(&src[off..off + WIN_LEN]);
+            if w < 7 {
+                off += q;
+                rem += r;
+                if rem >= 7 {
+                    rem -= 7;
+                    off += 1;
+                }
+            }
         }
         &stack_buf
     };
