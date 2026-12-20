@@ -1,0 +1,14 @@
+[package]
+name = "rans8"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Vendored zero-rans-rattle 8-way interleaved 12-bit rANS codec (Rattle #![dialect(Rust)])"
+
+[lib]
+name = "rans8"
+path = "src/lib.rt"
+
+[workspace]
+
+[dependencies]

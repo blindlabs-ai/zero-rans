@@ -1,0 +1,995 @@
+#![dialect(Rust)]
+// Copyright 2026 BlindLabs
+
+//! BlindLabs `zero-rans-rattle` 2D Socket LZ (`LZ2D`) and adaptive chunked
+//! streaming block codec (`ADST`).
+//!
+//! Dialect: `#![dialect(Rust)]` so `src/lib.rt` dual-compiles with `rustc` under
+//! a strict 1-line diff (stripping line 1). Pure `std.*` AnTT proofs live in
+//! `specs/SocketLz2d.antt` and `proofs/SocketLz2d.antt` (0 axioms, 0 holes,
+//! 0 native extensions).
+//!
+//! Wire layout (`LZ2D` frame):
+//! - bytes `0..4`: `LZ2D_MAGIC` (`"LZ2D"`)
+//! - bytes `4..8`: `row_stride` (`u32` LE, must be `> 0`)
+//! - bytes `8..12`: `orig_len` (`u32` LE, exact uncompressed length)
+//! - bytes `12..len-4`: tagged 1D/2D token stream partitioning `0x00..=0xFF`
+//!   - `0x00..=0x3E`: literal run `1..=63`
+//!   - `0x3F`: extended literal run `64 + varint_u32()`
+//!   - `0x40..=0x7E`: 2D vertical match (`dist = row_stride`), `len = 3..=65`
+//!   - `0x7F`: extended 2D vertical match (`dist = row_stride`), `len = 66 + varint_u32()`
+//!   - `0x80..=0x9E`: 2D 2-row match (`dist = 2 * row_stride`), `len = 3..=33`
+//!   - `0x9F`: extended 2D 2-row match (`dist = 2 * row_stride`), `len = 34 + varint_u32()`
+//!   - `0xA0..=0xBE`: short 1D match (`u8` raw `dist`, `1..=255`), `len = 3..=33`
+//!   - `0xBF`: extended short 1D match (`u8` raw `dist`, `1..=255`), `len = 34 + varint_u32()`
+//!   - `0xC0..=0xDE`: 16-bit match (`u16` LE raw `dist`, `1..=65535`), `len = 3..=33`
+//!   - `0xDF`: extended 16-bit match (`u16` LE raw `dist`, `1..=65535`), `len = 34 + varint_u32()`
+//!   - `0xE0..=0xFE`: 32-bit match (`u32` LE raw `dist`, `1..=MAX_OFFSET`), `len = 3..=33`
+//!   - `0xFF`: extended 32-bit match (`u32` LE raw `dist`, `1..=MAX_OFFSET`), `len = 34 + varint_u32()`
+//! - bytes `len-4..len`: IEEE 802.3 CRC32 trailer over all preceding bytes
+//!
+//! Wire layout (`ADST` streaming container):
+//! - bytes `0..4`: `ADST_MAGIC` (`"ADST"`)
+//! - bytes `4..8`: `block_size` (`u32` LE, must be `> 0`)
+//! - bytes `8..12`: `row_stride` (`u32` LE, must be `> 0`)
+//! - bytes `12..16`: `num_blocks` (`u32` LE)
+//! - bytes `16..24`: `orig_len` (`u64` LE)
+//! - repeated `num_blocks` times:
+//!   - byte `0`: `mode` (`0` = `Raw`, `1` = `Lz2d`)
+//!   - bytes `1..5`: `raw_len` (`u32` LE)
+//!   - bytes `5..9`: `comp_len` (`u32` LE)
+//!   - bytes `9..9+comp_len`: block payload
+//!   - bytes `9+comp_len..13+comp_len`: IEEE 802.3 CRC32 over block header + payload
+//! - final 4 bytes: IEEE 802.3 CRC32 trailer over stream header + all blocks
+
+pub const LZ2D_MAGIC: [u8; 4] = [0x4C, 0x5A, 0x32, 0x44];
+pub const ADST_MAGIC: [u8; 4] = [0x41, 0x44, 0x53, 0x54];
+
+const LZ2D_HEADER_LEN: usize = 12;
+const ADST_HEADER_LEN: usize = 24;
+const TRAILER_LEN: usize = 4;
+const BLOCK_HEADER_LEN: usize = 9;
+const BLOCK_FOOTER_LEN: usize = 4;
+
+const MODE_RAW: u8 = 0;
+const MODE_LZ2D: u8 = 1;
+
+const TAG_LIT_MAX: u8 = 0x3E;
+const TAG_LIT_EXT: u8 = 0x3F;
+const TAG_V1_BASE: u8 = 0x40;
+const TAG_V1_EXT: u8 = 0x7F;
+const TAG_V2_BASE: u8 = 0x80;
+const TAG_V2_EXT: u8 = 0x9F;
+const TAG_D8_BASE: u8 = 0xA0;
+const TAG_D8_EXT: u8 = 0xBF;
+const TAG_D16_BASE: u8 = 0xC0;
+const TAG_D16_EXT: u8 = 0xDF;
+const TAG_D32_BASE: u8 = 0xE0;
+const TAG_D32_EXT: u8 = 0xFF;
+
+const LIT_INLINE_MAX: usize = 63;
+const V1_INLINE_MIN: usize = 3;
+const V1_INLINE_MAX: usize = 65;
+const MATCH_INLINE_MIN: usize = 3;
+const MATCH_INLINE_MAX: usize = 33;
+const MIN_MATCH: usize = 3;
+
+const MAX_OFFSET: usize = 1 << 20;
+const HASH_BITS: u32 = 14;
+const HASH_BUCKETS: usize = 1 << HASH_BITS;
+const HASH_MASK: usize = HASH_BUCKETS - 1;
+const HASH_MUL: u32 = 0x9E37_79B1;
+const CRC32_POLY: u32 = 0xEDB8_8320;
+const MAX_CAP_MULT: usize = 16;
+const MIN_PREALLOC: usize = 4096;
+
+const ERR_ZERO_STRIDE: u32 = 1;
+const ERR_ZERO_BLOCK_SIZE: u32 = 2;
+const ERR_BAD_MAGIC: u32 = 3;
+const ERR_TRUNCATED: u32 = 4;
+const ERR_TRAILING: u32 = 5;
+const ERR_BAD_CRC: u32 = 6;
+const ERR_ZERO_DIST: u32 = 7;
+const ERR_OOB_DIST: u32 = 8;
+const ERR_LEN_MISMATCH: u32 = 9;
+const ERR_BAD_VARINT: u32 = 10;
+const ERR_BAD_MODE: u32 = 11;
+const ERR_OVERFLOW: u32 = 12;
+const ERR_BAD_BLOCK: u32 = 13;
+const ERR_STRIDE_MISMATCH: u32 = 14;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lz2dErr {
+    pub code: u32,
+    pub msg: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamConfig {
+    pub block_size: usize,
+    pub row_stride: usize,
+}
+
+fn lz2d_err(code: u32, msg: &str) -> Lz2dErr {
+    Lz2dErr {
+        code,
+        msg: msg.to_string(),
+    }
+}
+
+const fn build_crc32_table() -> [u32; 256] {
+    let mut tbl = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0u32;
+        while bit < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ CRC32_POLY;
+            } else {
+                c >>= 1;
+            }
+            bit += 1;
+        }
+        tbl[i] = c;
+        i += 1;
+    }
+    tbl
+}
+
+static CRC32_TABLE: [u32; 256] = build_crc32_table();
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+    }
+    crc
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFFu32, data)
+}
+
+fn read_u32_le(data: &[u8], pos: usize) -> Result<u32, Lz2dErr> {
+    let end = pos
+        .checked_add(4)
+        .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "u32 offset overflow"))?;
+    let slice = data
+        .get(pos..end)
+        .ok_or_else(|| lz2d_err(ERR_TRUNCATED, "truncated u32 field"))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(data: &[u8], pos: usize) -> Result<u64, Lz2dErr> {
+    let end = pos
+        .checked_add(8)
+        .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "u64 offset overflow"))?;
+    let slice = data
+        .get(pos..end)
+        .ok_or_else(|| lz2d_err(ERR_TRUNCATED, "truncated u64 field"))?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_u16_le(data: &[u8], pos: usize) -> Result<u16, Lz2dErr> {
+    let end = pos
+        .checked_add(2)
+        .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "u16 offset overflow"))?;
+    let slice = data
+        .get(pos..end)
+        .ok_or_else(|| lz2d_err(ERR_TRUNCATED, "truncated u16 field"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn write_varint_u32(out: &mut Vec<u8>, mut val: u32) {
+    while val >= 0x80 {
+        out.push(((val & 0x7F) as u8) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+fn varint_u32_len(mut val: u32) -> usize {
+    let mut n = 1usize;
+    while val >= 0x80 {
+        val >>= 7;
+        n += 1;
+    }
+    n
+}
+
+fn read_varint_u32(data: &[u8], pos: &mut usize) -> Result<u32, Lz2dErr> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let b = *data
+            .get(*pos)
+            .ok_or_else(|| lz2d_err(ERR_TRUNCATED, "truncated varint"))?;
+        *pos += 1;
+        if shift == 28 && b > 0x0F {
+            return Err(lz2d_err(ERR_BAD_VARINT, "varint u32 overflow"));
+        }
+        let more = (b & 0x80) != 0;
+        let low = b & 0x7F;
+        if !more && shift > 0 && low == 0 {
+            return Err(lz2d_err(ERR_BAD_VARINT, "non-canonical overlong varint"));
+        }
+        val |= u32::from(low) << shift;
+        if !more {
+            return Ok(val);
+        }
+        shift += 7;
+        if shift > 28 {
+            return Err(lz2d_err(ERR_BAD_VARINT, "varint exceeds 5 bytes"));
+        }
+    }
+}
+
+fn hash4_bucket(data: &[u8], pos: usize) -> usize {
+    let v = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+    ((v.wrapping_mul(HASH_MUL) >> (32 - HASH_BITS)) as usize) & HASH_MASK
+}
+
+fn match_len_at(input: &[u8], src: usize, dst: usize) -> usize {
+    let n = input.len();
+    let max_len = n.saturating_sub(dst);
+    let mut len = 0usize;
+    while len + 8 <= max_len {
+        let a = u64::from_le_bytes([
+            input[src + len],
+            input[src + len + 1],
+            input[src + len + 2],
+            input[src + len + 3],
+            input[src + len + 4],
+            input[src + len + 5],
+            input[src + len + 6],
+            input[src + len + 7],
+        ]);
+        let b = u64::from_le_bytes([
+            input[dst + len],
+            input[dst + len + 1],
+            input[dst + len + 2],
+            input[dst + len + 3],
+            input[dst + len + 4],
+            input[dst + len + 5],
+            input[dst + len + 6],
+            input[dst + len + 7],
+        ]);
+        let diff = a ^ b;
+        if diff != 0 {
+            return len + (diff.trailing_zeros() as usize >> 3);
+        }
+        len += 8;
+    }
+    while len < max_len && input[src + len] == input[dst + len] {
+        len += 1;
+    }
+    len
+}
+
+fn match_token_cost(dist: usize, row_stride: usize, len: usize) -> usize {
+    let row2 = row_stride.saturating_mul(2);
+    if dist == row_stride {
+        if len <= V1_INLINE_MAX {
+            1
+        } else {
+            1 + varint_u32_len((len - (V1_INLINE_MAX + 1)) as u32)
+        }
+    } else if dist == row2 && row2 > row_stride {
+        if len <= MATCH_INLINE_MAX {
+            1
+        } else {
+            1 + varint_u32_len((len - (MATCH_INLINE_MAX + 1)) as u32)
+        }
+    } else if dist <= 0xFF {
+        if len <= MATCH_INLINE_MAX {
+            2
+        } else {
+            2 + varint_u32_len((len - (MATCH_INLINE_MAX + 1)) as u32)
+        }
+    } else if dist <= 0xFFFF {
+        if len <= MATCH_INLINE_MAX {
+            3
+        } else {
+            3 + varint_u32_len((len - (MATCH_INLINE_MAX + 1)) as u32)
+        }
+    } else if len <= MATCH_INLINE_MAX {
+        5
+    } else {
+        5 + varint_u32_len((len - (MATCH_INLINE_MAX + 1)) as u32)
+    }
+}
+
+fn emit_literals(out: &mut Vec<u8>, lits: &[u8]) {
+    let mut off = 0usize;
+    let total = lits.len();
+    while off < total {
+        let rem = total - off;
+        if rem <= LIT_INLINE_MAX {
+            out.push((rem - 1) as u8);
+            out.extend_from_slice(&lits[off..off + rem]);
+            off += rem;
+        } else {
+            out.push(TAG_LIT_EXT);
+            write_varint_u32(out, (rem - (LIT_INLINE_MAX + 1)) as u32);
+            out.extend_from_slice(&lits[off..off + rem]);
+            off += rem;
+        }
+    }
+}
+
+fn emit_match(out: &mut Vec<u8>, dist: usize, row_stride: usize, len: usize) -> Result<(), Lz2dErr> {
+    if dist == 0 {
+        return Err(lz2d_err(ERR_ZERO_DIST, "cannot encode zero match distance"));
+    }
+    if dist > MAX_OFFSET {
+        return Err(lz2d_err(ERR_OOB_DIST, "match distance exceeds MAX_OFFSET"));
+    }
+    if len < MIN_MATCH {
+        return Err(lz2d_err(ERR_LEN_MISMATCH, "match length below MIN_MATCH"));
+    }
+    let row2 = row_stride.checked_mul(2);
+    if dist == row_stride {
+        if len <= V1_INLINE_MAX {
+            out.push(TAG_V1_BASE + ((len - V1_INLINE_MIN) as u8));
+        } else {
+            out.push(TAG_V1_EXT);
+            write_varint_u32(out, (len - (V1_INLINE_MAX + 1)) as u32);
+        }
+    } else if row2 == Some(dist) {
+        if len <= MATCH_INLINE_MAX {
+            out.push(TAG_V2_BASE + ((len - MATCH_INLINE_MIN) as u8));
+        } else {
+            out.push(TAG_V2_EXT);
+            write_varint_u32(out, (len - (MATCH_INLINE_MAX + 1)) as u32);
+        }
+    } else if dist <= 0xFF {
+        if len <= MATCH_INLINE_MAX {
+            out.push(TAG_D8_BASE + ((len - MATCH_INLINE_MIN) as u8));
+        } else {
+            out.push(TAG_D8_EXT);
+            write_varint_u32(out, (len - (MATCH_INLINE_MAX + 1)) as u32);
+        }
+        out.push(dist as u8);
+    } else if dist <= 0xFFFF {
+        if len <= MATCH_INLINE_MAX {
+            out.push(TAG_D16_BASE + ((len - MATCH_INLINE_MIN) as u8));
+        } else {
+            out.push(TAG_D16_EXT);
+            write_varint_u32(out, (len - (MATCH_INLINE_MAX + 1)) as u32);
+        }
+        out.extend_from_slice(&(dist as u16).to_le_bytes());
+    } else {
+        if len <= MATCH_INLINE_MAX {
+            out.push(TAG_D32_BASE + ((len - MATCH_INLINE_MIN) as u8));
+        } else {
+            out.push(TAG_D32_EXT);
+            write_varint_u32(out, (len - (MATCH_INLINE_MAX + 1)) as u32);
+        }
+        out.extend_from_slice(&(dist as u32).to_le_bytes());
+    }
+    Ok(())
+}
+
+fn try_candidate(
+    input: &[u8],
+    pos: usize,
+    dist: usize,
+    row_stride: usize,
+    best_dist: &mut usize,
+    best_len: &mut usize,
+    best_gain: &mut usize,
+) {
+    if dist == 0 || dist > pos || dist > MAX_OFFSET {
+        return;
+    }
+    let src = pos - dist;
+    let mlen = match_len_at(input, src, pos);
+    if mlen < MIN_MATCH {
+        return;
+    }
+    let cost = match_token_cost(dist, row_stride, mlen);
+    if mlen <= cost {
+        return;
+    }
+    let gain = mlen - cost;
+    let is_better = gain > *best_gain
+        || (gain == *best_gain && dist == row_stride && *best_dist != row_stride);
+    if is_better {
+        *best_dist = dist;
+        *best_len = mlen;
+        *best_gain = gain;
+    }
+}
+
+fn find_best_match(
+    input: &[u8],
+    pos: usize,
+    row_stride: usize,
+    rep0: usize,
+    h0: &[u32],
+    h1: &[u32],
+) -> (usize, usize) {
+    let mut best_dist = 0usize;
+    let mut best_len = 0usize;
+    let mut best_gain = 0usize;
+
+    // 1. Primary 2D vertical socket offsets (row directly above and 2 rows above).
+    try_candidate(
+        input,
+        pos,
+        row_stride,
+        row_stride,
+        &mut best_dist,
+        &mut best_len,
+        &mut best_gain,
+    );
+    if best_len >= 64 {
+        return (best_dist, best_len);
+    }
+    if let Some(row2) = row_stride.checked_mul(2) {
+        try_candidate(
+            input,
+            pos,
+            row2,
+            row_stride,
+            &mut best_dist,
+            &mut best_len,
+            &mut best_gain,
+        );
+    }
+    if best_len >= 64 {
+        return (best_dist, best_len);
+    }
+
+    // 2. Repeat offset and 2D shell neighbor probes.
+    if rep0 != row_stride {
+        try_candidate(
+            input,
+            pos,
+            rep0,
+            row_stride,
+            &mut best_dist,
+            &mut best_len,
+            &mut best_gain,
+        );
+    }
+    let deltas: [usize; 10] = [
+        row_stride.saturating_sub(1),
+        row_stride.saturating_add(1),
+        row_stride.saturating_sub(2),
+        row_stride.saturating_add(2),
+        row_stride.saturating_sub(4),
+        row_stride.saturating_add(4),
+        row_stride.saturating_mul(3),
+        row_stride.saturating_mul(4),
+        1,
+        4,
+    ];
+    for &d in &deltas {
+        if d > 0 && d <= pos && d <= MAX_OFFSET && input[pos - d] == input[pos] {
+            try_candidate(
+                input,
+                pos,
+                d,
+                row_stride,
+                &mut best_dist,
+                &mut best_len,
+                &mut best_gain,
+            );
+        }
+    }
+
+    // 3. 2-way Knuth multiplicative hash4 probes for general 1D/2D matches.
+    if pos + 4 <= input.len() {
+        let bkt = hash4_bucket(input, pos);
+        let c0 = h0[bkt];
+        if c0 > 0 {
+            let src = (c0 - 1) as usize;
+            if src < pos {
+                try_candidate(
+                    input,
+                    pos,
+                    pos - src,
+                    row_stride,
+                    &mut best_dist,
+                    &mut best_len,
+                    &mut best_gain,
+                );
+            }
+        }
+        let c1 = h1[bkt];
+        if c1 > 0 {
+            let src = (c1 - 1) as usize;
+            if src < pos {
+                try_candidate(
+                    input,
+                    pos,
+                    pos - src,
+                    row_stride,
+                    &mut best_dist,
+                    &mut best_len,
+                    &mut best_gain,
+                );
+            }
+        }
+    }
+
+    (best_dist, best_len)
+}
+
+fn hash4_insert(h0: &mut [u32], h1: &mut [u32], data: &[u8], pos: usize) {
+    if pos + 4 <= data.len() {
+        let bkt = hash4_bucket(data, pos);
+        let stamp = (pos as u32) + 1;
+        let prev = h0[bkt];
+        if prev != stamp {
+            h1[bkt] = prev;
+            h0[bkt] = stamp;
+        }
+    }
+}
+
+/// Encode `input` with 1D/2D socket LZ (`LZ2D`).
+/// Fails closed if `row_stride == 0` or if lengths exceed `u32::MAX`.
+pub fn lz2d_encode(input: &[u8], row_stride: usize) -> Result<Vec<u8>, Lz2dErr> {
+    if row_stride == 0 {
+        return Err(lz2d_err(ERR_ZERO_STRIDE, "row_stride must be non-zero"));
+    }
+    if row_stride > (u32::MAX as usize) {
+        return Err(lz2d_err(ERR_OVERFLOW, "row_stride exceeds u32::MAX"));
+    }
+    if input.len() > (u32::MAX as usize) {
+        return Err(lz2d_err(ERR_OVERFLOW, "input length exceeds u32::MAX"));
+    }
+
+    let n = input.len();
+    let mut out = Vec::with_capacity(LZ2D_HEADER_LEN + TRAILER_LEN + n.min(65536));
+    out.extend_from_slice(&LZ2D_MAGIC);
+    out.extend_from_slice(&(row_stride as u32).to_le_bytes());
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+
+    if n > 0 {
+        let mut h0 = vec![0u32; HASH_BUCKETS];
+        let mut h1 = vec![0u32; HASH_BUCKETS];
+        let mut pos = 0usize;
+        let mut lit_start = 0usize;
+        let mut rep0 = row_stride;
+
+        while pos < n {
+            if n - pos < MIN_MATCH {
+                break;
+            }
+            let (mut dist, mut mlen) = find_best_match(input, pos, row_stride, rep0, &h0, &h1);
+            hash4_insert(&mut h0, &mut h1, input, pos);
+
+            if dist > 0 && mlen >= MIN_MATCH {
+                // 1-step lazy match check for short matches.
+                if mlen < 16 && pos + 1 + MIN_MATCH <= n {
+                    let (nd, nl) = find_best_match(input, pos + 1, row_stride, rep0, &h0, &h1);
+                    if nd > 0 {
+                        let cur_gain = mlen.saturating_sub(match_token_cost(dist, row_stride, mlen));
+                        let nxt_gain = nl.saturating_sub(match_token_cost(nd, row_stride, nl));
+                        if nxt_gain > cur_gain + 1 {
+                            pos += 1;
+                            hash4_insert(&mut h0, &mut h1, input, pos);
+                            dist = nd;
+                            mlen = nl;
+                        }
+                    }
+                }
+                if pos > lit_start {
+                    emit_literals(&mut out, &input[lit_start..pos]);
+                }
+                emit_match(&mut out, dist, row_stride, mlen)?;
+                rep0 = dist;
+                let end = pos + mlen;
+                // Keep hash table lightly seeded near match tail for strong chained matches.
+                if mlen <= 32 {
+                    let mut k = pos + 1;
+                    while k < end && k + 4 <= n {
+                        hash4_insert(&mut h0, &mut h1, input, k);
+                        k += 1;
+                    }
+                } else if end >= 2 && end - 2 + 4 <= n {
+                    hash4_insert(&mut h0, &mut h1, input, end - 2);
+                }
+                pos = end;
+                lit_start = pos;
+            } else {
+                pos += 1;
+            }
+        }
+        if lit_start < n {
+            emit_literals(&mut out, &input[lit_start..n]);
+        }
+    }
+
+    let crc = crc32_ieee(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(out)
+}
+
+fn decode_match_len(tag: u8, base: u8, ext_tag: u8, min_inline: usize, max_inline: usize, payload: &[u8], pos: &mut usize) -> Result<usize, Lz2dErr> {
+    if tag == ext_tag {
+        let extra = read_varint_u32(payload, pos)? as usize;
+        (max_inline + 1)
+            .checked_add(extra)
+            .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "match length overflow"))
+    } else {
+        Ok(min_inline + ((tag - base) as usize))
+    }
+}
+
+fn copy_match(out: &mut Vec<u8>, dist: usize, mlen: usize, orig_len: usize) -> Result<(), Lz2dErr> {
+    if dist == 0 {
+        return Err(lz2d_err(ERR_ZERO_DIST, "zero match distance rejected"));
+    }
+    if dist > out.len() {
+        return Err(lz2d_err(ERR_OOB_DIST, "match distance exceeds output history"));
+    }
+    let next_len = out
+        .len()
+        .checked_add(mlen)
+        .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "decoded output length overflow"))?;
+    if next_len > orig_len {
+        return Err(lz2d_err(ERR_LEN_MISMATCH, "decoded match exceeds orig_len"));
+    }
+    let start = out.len() - dist;
+    if dist >= mlen {
+        out.extend_from_within(start..start + mlen);
+    } else if dist == 1 {
+        let b = out[start];
+        out.resize(next_len, b);
+    } else {
+        let mut rem = mlen;
+        while rem > 0 {
+            let take = if rem < dist { rem } else { dist };
+            out.extend_from_within(start..start + take);
+            rem -= take;
+        }
+    }
+    Ok(())
+}
+
+/// Exact inverse of `lz2d_encode`.
+/// Fails closed on bad magic, zero `row_stride`, CRC32 mismatch, zero/OOB distance,
+/// non-canonical varints, truncation, trailing bytes, or length mismatch.
+pub fn lz2d_decode(encoded: &[u8]) -> Result<Vec<u8>, Lz2dErr> {
+    let total = encoded.len();
+    if total < LZ2D_HEADER_LEN + TRAILER_LEN {
+        return Err(lz2d_err(ERR_TRUNCATED, "LZ2D frame shorter than minimum"));
+    }
+    if encoded[0..4] != LZ2D_MAGIC {
+        return Err(lz2d_err(ERR_BAD_MAGIC, "invalid LZ2D magic"));
+    }
+    let body_end = total - TRAILER_LEN;
+    let stored_crc = read_u32_le(encoded, body_end)?;
+    let actual_crc = crc32_ieee(&encoded[..body_end]);
+    if stored_crc != actual_crc {
+        return Err(lz2d_err(ERR_BAD_CRC, "LZ2D frame CRC32 mismatch"));
+    }
+
+    let row_stride = read_u32_le(encoded, 4)? as usize;
+    if row_stride == 0 {
+        return Err(lz2d_err(ERR_ZERO_STRIDE, "LZ2D frame row_stride is zero"));
+    }
+    let orig_len = read_u32_le(encoded, 8)? as usize;
+    let payload = &encoded[LZ2D_HEADER_LEN..body_end];
+    let cap_limit = encoded
+        .len()
+        .saturating_mul(MAX_CAP_MULT)
+        .max(MIN_PREALLOC);
+    let init_cap = if orig_len < cap_limit { orig_len } else { cap_limit };
+    let mut out = Vec::with_capacity(init_cap);
+
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let tag = payload[pos];
+        pos += 1;
+
+        if tag <= TAG_LIT_MAX {
+            let lits = (tag as usize) + 1;
+            let end = pos
+                .checked_add(lits)
+                .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "literal run overflow"))?;
+            let src = payload
+                .get(pos..end)
+                .ok_or_else(|| lz2d_err(ERR_TRUNCATED, "truncated literal run"))?;
+            let next_len = out
+                .len()
+                .checked_add(lits)
+                .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "decoded output overflow"))?;
+            if next_len > orig_len {
+                return Err(lz2d_err(ERR_LEN_MISMATCH, "literal run exceeds orig_len"));
+            }
+            out.extend_from_slice(src);
+            pos = end;
+        } else if tag == TAG_LIT_EXT {
+            let extra = read_varint_u32(payload, &mut pos)? as usize;
+            let lits = (LIT_INLINE_MAX + 1)
+                .checked_add(extra)
+                .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "extended literal len overflow"))?;
+            let end = pos
+                .checked_add(lits)
+                .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "extended literal offset overflow"))?;
+            let src = payload
+                .get(pos..end)
+                .ok_or_else(|| lz2d_err(ERR_TRUNCATED, "truncated extended literal run"))?;
+            let next_len = out
+                .len()
+                .checked_add(lits)
+                .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "decoded output overflow"))?;
+            if next_len > orig_len {
+                return Err(lz2d_err(ERR_LEN_MISMATCH, "extended literal exceeds orig_len"));
+            }
+            out.extend_from_slice(src);
+            pos = end;
+        } else if tag >= TAG_V1_BASE && tag <= TAG_V1_EXT {
+            let mlen = decode_match_len(
+                tag,
+                TAG_V1_BASE,
+                TAG_V1_EXT,
+                V1_INLINE_MIN,
+                V1_INLINE_MAX,
+                payload,
+                &mut pos,
+            )?;
+            copy_match(&mut out, row_stride, mlen, orig_len)?;
+        } else if tag >= TAG_V2_BASE && tag <= TAG_V2_EXT {
+            let mlen = decode_match_len(
+                tag,
+                TAG_V2_BASE,
+                TAG_V2_EXT,
+                MATCH_INLINE_MIN,
+                MATCH_INLINE_MAX,
+                payload,
+                &mut pos,
+            )?;
+            let dist = row_stride
+                .checked_mul(2)
+                .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "2-row stride overflow"))?;
+            copy_match(&mut out, dist, mlen, orig_len)?;
+        } else if tag >= TAG_D8_BASE && tag <= TAG_D8_EXT {
+            let mlen = decode_match_len(
+                tag,
+                TAG_D8_BASE,
+                TAG_D8_EXT,
+                MATCH_INLINE_MIN,
+                MATCH_INLINE_MAX,
+                payload,
+                &mut pos,
+            )?;
+            let dist = *payload
+                .get(pos)
+                .ok_or_else(|| lz2d_err(ERR_TRUNCATED, "truncated u8 distance"))?
+                as usize;
+            pos += 1;
+            copy_match(&mut out, dist, mlen, orig_len)?;
+        } else if tag >= TAG_D16_BASE && tag <= TAG_D16_EXT {
+            let mlen = decode_match_len(
+                tag,
+                TAG_D16_BASE,
+                TAG_D16_EXT,
+                MATCH_INLINE_MIN,
+                MATCH_INLINE_MAX,
+                payload,
+                &mut pos,
+            )?;
+            let dist = read_u16_le(payload, pos)? as usize;
+            pos += 2;
+            copy_match(&mut out, dist, mlen, orig_len)?;
+        } else {
+            let mlen = decode_match_len(
+                tag,
+                TAG_D32_BASE,
+                TAG_D32_EXT,
+                MATCH_INLINE_MIN,
+                MATCH_INLINE_MAX,
+                payload,
+                &mut pos,
+            )?;
+            let dist = read_u32_le(payload, pos)? as usize;
+            pos += 4;
+            copy_match(&mut out, dist, mlen, orig_len)?;
+        }
+    }
+
+    if pos != payload.len() {
+        return Err(lz2d_err(ERR_TRAILING, "trailing bytes in LZ2D payload"));
+    }
+    if out.len() != orig_len {
+        return Err(lz2d_err(ERR_LEN_MISMATCH, "decoded length differs from orig_len"));
+    }
+    Ok(out)
+}
+
+/// Chunked adaptive streaming encoder splitting `input` into `cfg.block_size`
+/// blocks with per-block `{Raw, Lz2d}` selection and CRC32 integrity protection.
+/// Fails closed if `cfg.block_size == 0` or `cfg.row_stride == 0`.
+pub fn adaptive_stream_encode(input: &[u8], cfg: &StreamConfig) -> Result<Vec<u8>, Lz2dErr> {
+    if cfg.block_size == 0 {
+        return Err(lz2d_err(ERR_ZERO_BLOCK_SIZE, "block_size must be non-zero"));
+    }
+    if cfg.row_stride == 0 {
+        return Err(lz2d_err(ERR_ZERO_STRIDE, "row_stride must be non-zero"));
+    }
+    if cfg.block_size > (u32::MAX as usize) {
+        return Err(lz2d_err(ERR_OVERFLOW, "block_size exceeds u32::MAX"));
+    }
+    if cfg.row_stride > (u32::MAX as usize) {
+        return Err(lz2d_err(ERR_OVERFLOW, "row_stride exceeds u32::MAX"));
+    }
+
+    let num_blocks = if input.is_empty() {
+        0usize
+    } else {
+        let q = input.len() / cfg.block_size;
+        let r = input.len() % cfg.block_size;
+        if r == 0 { q } else { q + 1 }
+    };
+    if num_blocks > (u32::MAX as usize) {
+        return Err(lz2d_err(ERR_OVERFLOW, "num_blocks exceeds u32::MAX"));
+    }
+
+    let mut out = Vec::with_capacity(
+        ADST_HEADER_LEN + TRAILER_LEN + input.len().min(65536) + num_blocks.saturating_mul(13),
+    );
+    out.extend_from_slice(&ADST_MAGIC);
+    out.extend_from_slice(&(cfg.block_size as u32).to_le_bytes());
+    out.extend_from_slice(&(cfg.row_stride as u32).to_le_bytes());
+    out.extend_from_slice(&(num_blocks as u32).to_le_bytes());
+    out.extend_from_slice(&(input.len() as u64).to_le_bytes());
+
+    let mut off = 0usize;
+    while off < input.len() {
+        let rem = input.len() - off;
+        let raw_len = if rem < cfg.block_size { rem } else { cfg.block_size };
+        let chunk = &input[off..off + raw_len];
+        let cand = lz2d_encode(chunk, cfg.row_stride)?;
+        let (mode, payload): (u8, &[u8]) = if cand.len() < chunk.len() {
+            (MODE_LZ2D, &cand)
+        } else {
+            (MODE_RAW, chunk)
+        };
+        if payload.len() > (u32::MAX as usize) {
+            return Err(lz2d_err(ERR_OVERFLOW, "block payload exceeds u32::MAX"));
+        }
+
+        let block_start = out.len();
+        out.push(mode);
+        out.extend_from_slice(&(raw_len as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        let bcrc = crc32_ieee(&out[block_start..]);
+        out.extend_from_slice(&bcrc.to_le_bytes());
+        off += raw_len;
+    }
+
+    let scrc = crc32_ieee(&out);
+    out.extend_from_slice(&scrc.to_le_bytes());
+    Ok(out)
+}
+
+/// Exact streaming inverse of `adaptive_stream_encode`.
+/// Verifies stream magic, non-zero `block_size` and `row_stride`, stream CRC32,
+/// per-block CRC32, mode validity, inner `LZ2D` `row_stride` agreement, per-block
+/// raw lengths, block count, and total `orig_len`.
+pub fn adaptive_stream_decode(encoded: &[u8]) -> Result<Vec<u8>, Lz2dErr> {
+    let total = encoded.len();
+    if total < ADST_HEADER_LEN + TRAILER_LEN {
+        return Err(lz2d_err(ERR_TRUNCATED, "ADST stream shorter than minimum"));
+    }
+    if encoded[0..4] != ADST_MAGIC {
+        return Err(lz2d_err(ERR_BAD_MAGIC, "invalid ADST magic"));
+    }
+    let body_end = total - TRAILER_LEN;
+    let stored_scrc = read_u32_le(encoded, body_end)?;
+    let actual_scrc = crc32_ieee(&encoded[..body_end]);
+    if stored_scrc != actual_scrc {
+        return Err(lz2d_err(ERR_BAD_CRC, "ADST stream CRC32 mismatch"));
+    }
+
+    let block_size = read_u32_le(encoded, 4)? as usize;
+    if block_size == 0 {
+        return Err(lz2d_err(ERR_ZERO_BLOCK_SIZE, "ADST block_size is zero"));
+    }
+    let row_stride = read_u32_le(encoded, 8)? as usize;
+    if row_stride == 0 {
+        return Err(lz2d_err(ERR_ZERO_STRIDE, "ADST row_stride is zero"));
+    }
+    let num_blocks = read_u32_le(encoded, 12)? as usize;
+    let orig_len_u64 = read_u64_le(encoded, 16)?;
+    let orig_len = usize::try_from(orig_len_u64)
+        .map_err(|_| lz2d_err(ERR_OVERFLOW, "orig_len exceeds usize"))?;
+
+    let cap_limit = encoded
+        .len()
+        .saturating_mul(MAX_CAP_MULT)
+        .max(MIN_PREALLOC);
+    let init_cap = if orig_len < cap_limit { orig_len } else { cap_limit };
+    let mut out = Vec::with_capacity(init_cap);
+
+    let mut pos = ADST_HEADER_LEN;
+    for blk_idx in 0..num_blocks {
+        let block_start = pos;
+        let header_end = pos
+            .checked_add(BLOCK_HEADER_LEN)
+            .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "block header offset overflow"))?;
+        if header_end > body_end {
+            return Err(lz2d_err(ERR_TRUNCATED, "truncated ADST block header"));
+        }
+        let mode = encoded[pos];
+        let raw_len = read_u32_le(encoded, pos + 1)? as usize;
+        let comp_len = read_u32_le(encoded, pos + 5)? as usize;
+        if raw_len == 0 || raw_len > block_size {
+            return Err(lz2d_err(ERR_BAD_BLOCK, "block raw_len out of range"));
+        }
+        if blk_idx + 1 < num_blocks && raw_len != block_size {
+            return Err(lz2d_err(ERR_BAD_BLOCK, "non-final block shorter than block_size"));
+        }
+
+        let pay_start = header_end;
+        let pay_end = pay_start
+            .checked_add(comp_len)
+            .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "block payload offset overflow"))?;
+        let blk_end = pay_end
+            .checked_add(BLOCK_FOOTER_LEN)
+            .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "block footer offset overflow"))?;
+        if blk_end > body_end {
+            return Err(lz2d_err(ERR_TRUNCATED, "truncated ADST block body"));
+        }
+
+        let stored_bcrc = read_u32_le(encoded, pay_end)?;
+        let actual_bcrc = crc32_ieee(&encoded[block_start..pay_end]);
+        if stored_bcrc != actual_bcrc {
+            return Err(lz2d_err(ERR_BAD_CRC, "ADST block CRC32 mismatch"));
+        }
+
+        let payload = &encoded[pay_start..pay_end];
+        let next_len = out
+            .len()
+            .checked_add(raw_len)
+            .ok_or_else(|| lz2d_err(ERR_OVERFLOW, "stream output length overflow"))?;
+        if next_len > orig_len {
+            return Err(lz2d_err(ERR_LEN_MISMATCH, "block raw_len exceeds stream orig_len"));
+        }
+
+        if mode == MODE_RAW {
+            if comp_len != raw_len {
+                return Err(lz2d_err(ERR_LEN_MISMATCH, "raw block comp_len != raw_len"));
+            }
+            out.extend_from_slice(payload);
+        } else if mode == MODE_LZ2D {
+            if payload.len() < LZ2D_HEADER_LEN + TRAILER_LEN {
+                return Err(lz2d_err(ERR_TRUNCATED, "inner LZ2D block truncated"));
+            }
+            let inner_stride = read_u32_le(payload, 4)? as usize;
+            if inner_stride != row_stride {
+                return Err(lz2d_err(
+                    ERR_STRIDE_MISMATCH,
+                    "inner LZ2D row_stride disagrees with ADST header",
+                ));
+            }
+            let decoded = lz2d_decode(payload)?;
+            if decoded.len() != raw_len {
+                return Err(lz2d_err(ERR_LEN_MISMATCH, "decoded LZ2D block length mismatch"));
+            }
+            out.extend_from_slice(&decoded);
+        } else {
+            return Err(lz2d_err(ERR_BAD_MODE, "unknown ADST block mode"));
+        }
+
+        pos = blk_end;
+    }
+
+    if pos != body_end {
+        return Err(lz2d_err(ERR_TRAILING, "trailing bytes after final ADST block"));
+    }
+    if out.len() != orig_len {
+        return Err(lz2d_err(ERR_LEN_MISMATCH, "decoded stream length != orig_len"));
+    }
+    Ok(out)
+}

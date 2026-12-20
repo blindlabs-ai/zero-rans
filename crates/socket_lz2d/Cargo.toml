@@ -1,0 +1,14 @@
+[package]
+name = "socket_lz2d"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Vendored zero-rans-rattle 2D Socket LZ (LZ2D) and adaptive streaming block codec (ADST) (Rattle #![dialect(Rust)])"
+
+[lib]
+name = "socket_lz2d"
+path = "src/lib.rt"
+
+[workspace]
+
+[dependencies]

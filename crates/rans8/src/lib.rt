@@ -1,0 +1,750 @@
+#![dialect(Rust)]
+// Copyright 2026 BlindLabs
+
+//! Zero-spill 8-way interleaved 12-bit rANS encoder and decoder.
+//!
+//! Carrier invariant (exact u32 state, u64 renorm threshold):
+//! - `RANS_PROB_BITS = 12`, `RANS_PROB_SCALE = 4096`
+//! - `RANS_L = 1 << 23`, `RANS_UPPER = 1 << 31`
+//! - Byte renormalization (`b = 256`): for every `freq in [1, 4096]`,
+//!   `x_max = ((RANS_L as u64 >> 12) << 8) * freq as u64` lies in
+//!   `[2^19, 2^31]`, post-renorm state lies in `[2^11 * freq, 2^19 * freq)`,
+//!   and every encoded lane state lies strictly in `[2^23, 2^31)`.
+
+pub const RANS_PROB_BITS: u32 = 12;
+pub const RANS_PROB_SCALE: u32 = 4096;
+pub const RANS_L: u32 = 1 << 23;
+
+const RANS_MASK: u32 = RANS_PROB_SCALE - 1;
+const RANS_UPPER: u32 = 1 << 31;
+const MAGIC: [u8; 4] = [b'Z', b'R', b'8', 1];
+const TAG_DENSE: u8 = 0xE0;
+const TAG_RLE: u8 = 0xF0;
+const TAG_RAW: u8 = 0xF1;
+const MAX_GROUP_BYTES: usize = 16;
+
+/// Typed error returned by `rans8` table building, encoding, and decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RansErr {
+    pub code: u32,
+    pub msg: String,
+}
+
+/// Normalized 12-bit rANS symbol probability table and decode lookup table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RansTable {
+    pub freq: [u16; 256],
+    pub cum: [u16; 256],
+    pub sym_lut: [u8; 4096],
+}
+
+#[derive(Clone, Copy, Default)]
+struct EncSym {
+    freq: u32,
+    cum: u32,
+    x_max: u64,
+    rcp: u64,
+    rcp_shift: u32,
+}
+
+struct BitIo<'a> {
+    out: Option<&'a mut Vec<u8>>,
+    src: &'a [u8],
+    pos: usize,
+    acc: u64,
+    bits: u32,
+}
+
+impl<'a> BitIo<'a> {
+    fn put(&mut self, val: u32, width: u32) {
+        self.acc |= (val as u64) << self.bits;
+        self.bits += width;
+        if let Some(dst) = self.out.as_deref_mut() {
+            while self.bits >= 8 {
+                dst.push(self.acc as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+    }
+
+    fn finish(self) {
+        if self.bits > 0 {
+            if let Some(dst) = self.out {
+                dst.push(self.acc as u8);
+            }
+        }
+    }
+
+    fn get(&mut self, width: u32) -> Result<u32, RansErr> {
+        while self.bits < width {
+            let byte = *self
+                .src
+                .get(self.pos)
+                .ok_or_else(|| make_err(6, "truncated frequency table bits"))?;
+            self.acc |= (byte as u64) << self.bits;
+            self.pos += 1;
+            self.bits += 8;
+        }
+        let mask = (1u64 << width) - 1;
+        let val = (self.acc & mask) as u32;
+        self.acc >>= width;
+        self.bits -= width;
+        Ok(val)
+    }
+}
+
+fn make_err(code: u32, msg: &str) -> RansErr {
+    RansErr {
+        code,
+        msg: msg.to_string(),
+    }
+}
+
+fn encode_varint(mut val: usize, out: &mut Vec<u8>) {
+    while val >= 0x80 {
+        out.push(((val & 0x7F) as u8) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+fn decode_varint(wire: &[u8], pos: &mut usize) -> Result<usize, RansErr> {
+    let slice = wire
+        .get(*pos..)
+        .ok_or_else(|| make_err(6, "truncated varint"))?;
+    let max_bytes = (usize::BITS / 7 + 1) as usize;
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    for (idx, &byte) in slice.iter().take(max_bytes).enumerate() {
+        let low = (byte & 0x7F) as usize;
+        let shifted = low
+            .checked_shl(shift)
+            .ok_or_else(|| make_err(3, "varint shift overflow"))?;
+        if shift >= usize::BITS || (shifted >> shift) != low {
+            return Err(make_err(3, "varint overflow"));
+        }
+        val |= shifted;
+        if (byte & 0x80) == 0 {
+            *pos += idx + 1;
+            return Ok(val);
+        }
+        shift += 7;
+    }
+    Err(make_err(3, "unterminated varint"))
+}
+
+fn count_bytes_4way(input: &[u8]) -> [u32; 256] {
+    let mut c0 = [0u32; 256];
+    let mut c1 = [0u32; 256];
+    let mut c2 = [0u32; 256];
+    let mut c3 = [0u32; 256];
+    let chunks = input.chunks_exact(4);
+    let rem = chunks.remainder();
+    for ch in chunks {
+        c0[ch[0] as usize] += 1;
+        c1[ch[1] as usize] += 1;
+        c2[ch[2] as usize] += 1;
+        c3[ch[3] as usize] += 1;
+    }
+    for &b in rem {
+        c0[b as usize] += 1;
+    }
+    for i in 0..256usize {
+        c0[i] += c1[i] + c2[i] + c3[i];
+    }
+    c0
+}
+
+fn normalize_counts(counts: &[u32; 256]) -> Result<[u16; 256], RansErr> {
+    let total: u64 = counts.iter().map(|&c| c as u64).sum();
+    if total == 0 {
+        return Err(make_err(1, "empty input"));
+    }
+    let shift = 70 + total.ilog2();
+    let total_u128 = total as u128;
+    let rcp = ((1u128 << shift) + total_u128 - 1) / total_u128;
+    let half = (total >> 1) as u128;
+    let mut freq = [0u16; 256];
+    let mut sum = 0u32;
+    let mut max_sym = 0usize;
+    let mut max_count = 0u32;
+
+    for s in 0..256usize {
+        let c = counts[s];
+        if c == 0 {
+            continue;
+        }
+        if c > max_count {
+            max_count = c;
+            max_sym = s;
+        }
+        let scaled = (((c as u128) * (RANS_PROB_SCALE as u128) + half) * rcp) >> shift;
+        let f = if scaled == 0 { 1u16 } else { scaled as u16 };
+        freq[s] = f;
+        sum += f as u32;
+    }
+
+    while sum > RANS_PROB_SCALE {
+        let mut best = 0usize;
+        let mut best_f = 1u16;
+        for (s, &fv) in freq.iter().enumerate() {
+            if fv > best_f {
+                best_f = fv;
+                best = s;
+            }
+        }
+        if best_f <= 1 {
+            return Err(make_err(9, "cannot normalize counts to 4096"));
+        }
+        let excess = (sum - RANS_PROB_SCALE) as u16;
+        let avail = best_f - 1;
+        let step = if excess < avail { excess } else { avail };
+        freq[best] -= step;
+        sum -= step as u32;
+    }
+
+    if sum < RANS_PROB_SCALE {
+        freq[max_sym] += (RANS_PROB_SCALE - sum) as u16;
+    }
+    Ok(freq)
+}
+
+fn build_table_from_freq(freq: [u16; 256]) -> Result<RansTable, RansErr> {
+    let mut cum = [0u16; 256];
+    let mut sym_lut = [0u8; 4096];
+    let mut acc = 0usize;
+    for (s, &fv) in freq.iter().enumerate() {
+        let f = fv as usize;
+        if f == 0 {
+            continue;
+        }
+        if acc + f > RANS_PROB_SCALE as usize {
+            return Err(make_err(4, "frequency sum exceeds 4096"));
+        }
+        cum[s] = acc as u16;
+        for off in 0..f {
+            sym_lut[acc + off] = s as u8;
+        }
+        acc += f;
+    }
+    if acc != RANS_PROB_SCALE as usize {
+        return Err(make_err(4, "frequency sum does not equal 4096"));
+    }
+    Ok(RansTable { freq, cum, sym_lut })
+}
+
+/// Computes an exact 12-bit normalized frequency table (`sum == 4096`) for `input`.
+///
+/// Every byte observed in `input` receives `freq[s] >= 1`. Empty input fails
+/// closed with `RansErr { code: 1, .. }`.
+pub fn build_rans_table(input: &[u8]) -> Result<RansTable, RansErr> {
+    if input.is_empty() {
+        return Err(make_err(1, "empty input"));
+    }
+    let counts = count_bytes_4way(input);
+    let freq = normalize_counts(&counts)?;
+    build_table_from_freq(freq)
+}
+
+fn build_enc_table(table: &RansTable) -> [EncSym; 256] {
+    let mut enc = [EncSym::default(); 256];
+    let x_max_base = ((RANS_L as u64) >> RANS_PROB_BITS) << 8;
+    for s in 0..256usize {
+        let f = table.freq[s] as u32;
+        if f == 0 {
+            continue;
+        }
+        let log_ceil = if f == 1 { 0 } else { (f - 1).ilog2() + 1 };
+        let rs = 31 + log_ceil;
+        enc[s] = EncSym {
+            freq: f,
+            cum: table.cum[s] as u32,
+            x_max: x_max_base * (f as u64),
+            rcp: (1u64 << rs).div_ceil(f as u64),
+            rcp_shift: rs,
+        };
+    }
+    enc
+}
+
+fn fill_decode_lut(freq: &[u16; 256]) -> Result<Vec<u32>, RansErr> {
+    let mut lut = vec![0u32; RANS_PROB_SCALE as usize];
+    let mut cum = 0usize;
+    for (s, &fv) in freq.iter().enumerate() {
+        let f = fv as usize;
+        if f == 0 {
+            continue;
+        }
+        if cum + f > RANS_PROB_SCALE as usize {
+            return Err(make_err(4, "decode LUT frequency sum exceeds 4096"));
+        }
+        let base = (s as u32) | (((f as u32) - 1) << 20);
+        for off in 0..f {
+            lut[cum + off] = base | ((off as u32) << 8);
+        }
+        cum += f;
+    }
+    if cum != RANS_PROB_SCALE as usize {
+        return Err(make_err(4, "decode LUT frequency sum does not equal 4096"));
+    }
+    Ok(lut)
+}
+
+fn write_freq_table(freq: &[u16; 256], out: &mut Vec<u8>) {
+    let mut syms = [0u8; 256];
+    let mut u_cnt = 0usize;
+    let mut max_f = 0u16;
+    for (s, &f) in freq.iter().enumerate() {
+        if f > 0 {
+            syms[u_cnt] = s as u8;
+            u_cnt += 1;
+            if f > max_f {
+                max_f = f;
+            }
+        }
+    }
+    if u_cnt <= 32 {
+        let (code, width) = match max_f {
+            0..=64 => (0u8, 6u32),
+            65..=256 => (1u8, 8u32),
+            257..=1024 => (2u8, 10u32),
+            _ => (3u8, 12u32),
+        };
+        out.push((code << 5) | ((u_cnt as u8) - 1));
+        out.extend_from_slice(&syms[..u_cnt]);
+        let mut bw = BitIo {
+            out: Some(out),
+            src: &[],
+            pos: 0,
+            acc: 0,
+            bits: 0,
+        };
+        for &s in &syms[..u_cnt - 1] {
+            bw.put((freq[s as usize] - 1) as u32, width);
+        }
+        bw.finish();
+    } else {
+        out.push(TAG_DENSE);
+        let mut bitmap = [0u8; 32];
+        for &s in &syms[..u_cnt] {
+            bitmap[(s >> 3) as usize] |= 1u8 << (s & 7);
+        }
+        out.extend_from_slice(&bitmap);
+        for &s in &syms[..u_cnt - 1] {
+            encode_varint((freq[s as usize] - 1) as usize, out);
+        }
+    }
+}
+
+fn read_freq_table(wire: &[u8], pos: &mut usize) -> Result<[u16; 256], RansErr> {
+    let tag = *wire
+        .get(*pos)
+        .ok_or_else(|| make_err(6, "missing frequency table tag"))?;
+    *pos += 1;
+    let mode = tag >> 5;
+    let mut freq = [0u16; 256];
+    let mut syms_buf = [0u8; 256];
+    let mut u_cnt = 0usize;
+    let width = if mode < 4 {
+        [6u32, 8, 10, 12][mode as usize]
+    } else {
+        0
+    };
+
+    if mode < 4 {
+        u_cnt = ((tag & 31) as usize) + 1;
+        let end = pos
+            .checked_add(u_cnt)
+            .ok_or_else(|| make_err(4, "sparse table length overflow"))?;
+        let syms = wire
+            .get(*pos..end)
+            .ok_or_else(|| make_err(6, "truncated sparse symbol list"))?;
+        *pos = end;
+        for i in 1..u_cnt {
+            if syms[i] <= syms[i - 1] {
+                return Err(make_err(4, "unsorted sparse symbol list"));
+            }
+        }
+        syms_buf[..u_cnt].copy_from_slice(syms);
+    } else if tag == TAG_DENSE {
+        let end = pos
+            .checked_add(32)
+            .ok_or_else(|| make_err(4, "dense bitmap length overflow"))?;
+        let bm = wire
+            .get(*pos..end)
+            .ok_or_else(|| make_err(6, "truncated dense bitmap"))?;
+        *pos = end;
+        for i in 0..256usize {
+            if (bm[i >> 3] & (1u8 << (i & 7))) != 0 {
+                syms_buf[u_cnt] = i as u8;
+                u_cnt += 1;
+            }
+        }
+        if u_cnt < 2 {
+            return Err(make_err(4, "dense table has fewer than 2 symbols"));
+        }
+    } else {
+        return Err(make_err(4, "unknown frequency table tag"));
+    }
+
+    let mut sum = 0u32;
+    if width > 0 {
+        let mut br = BitIo {
+            out: None,
+            src: wire,
+            pos: *pos,
+            acc: 0,
+            bits: 0,
+        };
+        for &s in &syms_buf[..u_cnt - 1] {
+            let f = br.get(width)? + 1;
+            sum = sum
+                .checked_add(f)
+                .ok_or_else(|| make_err(4, "frequency sum overflow"))?;
+            if sum >= RANS_PROB_SCALE {
+                return Err(make_err(4, "sparse frequency sum reaches 4096 early"));
+            }
+            freq[s as usize] = f as u16;
+        }
+        if br.acc != 0 {
+            return Err(make_err(4, "nonzero padding bits in sparse table"));
+        }
+        *pos = br.pos;
+    } else {
+        for &s in &syms_buf[..u_cnt - 1] {
+            let raw = decode_varint(wire, pos)?;
+            let f_usize = raw
+                .checked_add(1)
+                .ok_or_else(|| make_err(4, "dense frequency overflow"))?;
+            if f_usize >= RANS_PROB_SCALE as usize {
+                return Err(make_err(4, "dense frequency out of range"));
+            }
+            let f = f_usize as u32;
+            sum = sum
+                .checked_add(f)
+                .ok_or_else(|| make_err(4, "frequency sum overflow"))?;
+            if sum >= RANS_PROB_SCALE {
+                return Err(make_err(4, "dense frequency sum reaches 4096 early"));
+            }
+            freq[s as usize] = f as u16;
+        }
+    }
+
+    let last_f = RANS_PROB_SCALE - sum;
+    if last_f == 0 {
+        return Err(make_err(4, "final symbol has zero frequency"));
+    }
+    freq[syms_buf[u_cnt - 1] as usize] = last_f as u16;
+    Ok(freq)
+}
+
+fn renorm_enc_byte(mut state: u32, x_max: u64, stage: &mut [u8; 16], lp: &mut usize) -> u32 {
+    if (state as u64) >= x_max {
+        stage[*lp] = state as u8;
+        *lp += 1;
+        state >>= 8;
+        if (state as u64) >= x_max {
+            stage[*lp] = state as u8;
+            *lp += 1;
+            state >>= 8;
+        }
+    }
+    state
+}
+
+fn enc_update(x: u32, sym: &EncSym) -> u32 {
+    let q = ((x as u64).wrapping_mul(sym.rcp) >> sym.rcp_shift) as u32;
+    let rem = x - q * sym.freq;
+    (q << RANS_PROB_BITS) + rem + sym.cum
+}
+
+fn pack_states_and_stream(states: [u32; 8], rev_stream: &[u8], out: &mut Vec<u8>) {
+    let mut hi_mask = 0u8;
+    for (k, &st) in states.iter().enumerate() {
+        if st >= (1u32 << 24) {
+            hi_mask |= 1u8 << k;
+        }
+    }
+    out.push(hi_mask);
+    for &st in &states {
+        out.push(st as u8);
+        out.push((st >> 8) as u8);
+        out.push((st >> 16) as u8);
+        if st >= (1u32 << 24) {
+            out.push((st >> 24) as u8);
+        }
+    }
+    encode_varint(rev_stream.len(), out);
+    let base = out.len();
+    out.resize(base + rev_stream.len(), 0);
+    for (dst, &b) in out[base..].iter_mut().zip(rev_stream.iter().rev()) {
+        *dst = b;
+    }
+}
+
+fn unpack_states_and_stream<'a>(
+    wire: &'a [u8],
+    pos: &mut usize,
+) -> Result<([u32; 8], &'a [u8]), RansErr> {
+    let hi_mask = *wire
+        .get(*pos)
+        .ok_or_else(|| make_err(6, "truncated lane state mask"))?;
+    *pos += 1;
+    let mut states = [0u32; 8];
+    for (k, st) in states.iter_mut().enumerate() {
+        let end = pos
+            .checked_add(3)
+            .ok_or_else(|| make_err(6, "lane state offset overflow"))?;
+        let s3 = wire
+            .get(*pos..end)
+            .ok_or_else(|| make_err(6, "truncated lane state"))?;
+        *pos = end;
+        let b3 = if (hi_mask & (1u8 << k)) != 0 {
+            let v = *wire
+                .get(*pos)
+                .ok_or_else(|| make_err(6, "truncated lane state high byte"))?
+                as u32;
+            *pos += 1;
+            v
+        } else {
+            0u32
+        };
+        let val = (s3[0] as u32) | ((s3[1] as u32) << 8) | ((s3[2] as u32) << 16) | (b3 << 24);
+        if val < RANS_L || val >= RANS_UPPER {
+            return Err(make_err(5, "lane state out of [RANS_L, RANS_UPPER)"));
+        }
+        *st = val;
+    }
+    let slen = decode_varint(wire, pos)?;
+    let end = pos
+        .checked_add(slen)
+        .ok_or_else(|| make_err(6, "stream length overflow"))?;
+    let stream = wire
+        .get(*pos..end)
+        .ok_or_else(|| make_err(6, "truncated rANS stream"))?;
+    *pos = end;
+    Ok((states, stream))
+}
+
+/// Encodes `input` using zero-spill 8-way interleaved 12-bit rANS.
+///
+/// Handles arbitrary lengths (`0, 1..7, 8, 9..`), constant inputs via compact
+/// RLE framing, and incompressible inputs via raw fallback.
+pub fn rans8_encode(input: &[u8]) -> Result<Vec<u8>, RansErr> {
+    let mut out = Vec::with_capacity(input.len() + 64);
+    out.extend_from_slice(&MAGIC);
+    encode_varint(input.len(), &mut out);
+    if input.is_empty() {
+        return Ok(out);
+    }
+
+    let first = input[0];
+    if input.iter().all(|&b| b == first) {
+        out.push(TAG_RLE);
+        out.push(first);
+        return Ok(out);
+    }
+
+    if input.len() < 32 {
+        out.push(TAG_RAW);
+        out.extend_from_slice(input);
+        return Ok(out);
+    }
+
+    let table = build_rans_table(input)?;
+    let enc = build_enc_table(&table);
+    let payload_start = out.len();
+    write_freq_table(&table.freq, &mut out);
+
+    let q = input.len() >> 3;
+    let r = input.len() & 7;
+    let mut states = [RANS_L; 8];
+    let mut rev_stream = Vec::with_capacity(input.len() + 32);
+    let mut stage = [0u8; 16];
+
+    if r > 0 {
+        let mut lp = 0usize;
+        let tail_base = q << 3;
+        for k in (0..r).rev() {
+            let sym = &enc[input[tail_base + k] as usize];
+            let x = renorm_enc_byte(states[k], sym.x_max, &mut stage, &mut lp);
+            states[k] = enc_update(x, sym);
+        }
+        rev_stream.extend_from_slice(&stage[..lp]);
+    }
+
+    for g in (0..q).rev() {
+        let base = g << 3;
+        let syms = [
+            enc[input[base] as usize],
+            enc[input[base + 1] as usize],
+            enc[input[base + 2] as usize],
+            enc[input[base + 3] as usize],
+            enc[input[base + 4] as usize],
+            enc[input[base + 5] as usize],
+            enc[input[base + 6] as usize],
+            enc[input[base + 7] as usize],
+        ];
+        let old = states;
+        let mut xs = [0u32; 8];
+        let mut lp = 0usize;
+        for k in (0..8usize).rev() {
+            xs[k] = renorm_enc_byte(old[k], syms[k].x_max, &mut stage, &mut lp);
+        }
+        rev_stream.extend_from_slice(&stage[..lp]);
+        for k in 0..8usize {
+            states[k] = enc_update(xs[k], &syms[k]);
+        }
+    }
+
+    pack_states_and_stream(states, &rev_stream, &mut out);
+
+    if out.len() - payload_start >= 1 + input.len() {
+        out.truncate(payload_start);
+        out.push(TAG_RAW);
+        out.extend_from_slice(input);
+    }
+    Ok(out)
+}
+
+fn dec_step_checked(
+    entry: u32,
+    state: &mut u32,
+    stream: &[u8],
+    spos: &mut usize,
+) -> Result<u8, RansErr> {
+    let freq = (entry >> 20) + 1;
+    let off = (entry >> 8) & RANS_MASK;
+    let mut next = freq * (*state >> RANS_PROB_BITS) + off;
+    if next < RANS_L {
+        let b0 = *stream
+            .get(*spos)
+            .ok_or_else(|| make_err(6, "stream underflow"))? as u32;
+        *spos += 1;
+        next = (next << 8) | b0;
+        if next < RANS_L {
+            let b1 = *stream
+                .get(*spos)
+                .ok_or_else(|| make_err(6, "stream underflow"))? as u32;
+            *spos += 1;
+            next = (next << 8) | b1;
+        }
+    }
+    *state = next;
+    Ok(entry as u8)
+}
+
+/// Decodes a byte frame produced by `rans8_encode`.
+///
+/// Fails closed with `RansErr` on invalid headers, corrupt frequency tables,
+/// truncated buffers, trailing garbage, or lane-state mismatch.
+pub fn rans8_decode(encoded: &[u8]) -> Result<Vec<u8>, RansErr> {
+    if encoded.len() < MAGIC.len() || encoded[..4] != MAGIC {
+        return Err(make_err(2, "invalid rans8 magic header"));
+    }
+    let mut pos = MAGIC.len();
+    let orig_len = decode_varint(encoded, &mut pos)?;
+    if orig_len == 0 {
+        if pos != encoded.len() {
+            return Err(make_err(7, "unexpected trailing bytes after empty frame"));
+        }
+        return Ok(Vec::new());
+    }
+
+    let tag = *encoded
+        .get(pos)
+        .ok_or_else(|| make_err(6, "missing frame tag"))?;
+    if tag == TAG_RLE {
+        let sym = *encoded
+            .get(pos + 1)
+            .ok_or_else(|| make_err(6, "truncated RLE frame"))?;
+        if pos + 2 != encoded.len() {
+            return Err(make_err(7, "trailing bytes after RLE frame"));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(orig_len)
+            .map_err(|_| make_err(6, "RLE output allocation failed"))?;
+        out.resize(orig_len, sym);
+        return Ok(out);
+    }
+    if tag == TAG_RAW {
+        let start = pos + 1;
+        let end = start
+            .checked_add(orig_len)
+            .ok_or_else(|| make_err(6, "raw frame length overflow"))?;
+        let slice = encoded
+            .get(start..end)
+            .ok_or_else(|| make_err(6, "truncated raw frame"))?;
+        if end != encoded.len() {
+            return Err(make_err(7, "trailing bytes after raw frame"));
+        }
+        return Ok(slice.to_vec());
+    }
+
+    let freq = read_freq_table(encoded, &mut pos)?;
+    let (mut states, stream) = unpack_states_and_stream(encoded, &mut pos)?;
+    if pos != encoded.len() {
+        return Err(make_err(7, "trailing bytes after rANS stream"));
+    }
+    let lut = fill_decode_lut(&freq)?;
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| make_err(6, "decode output allocation failed"))?;
+    out.resize(orig_len, 0u8);
+
+    let q = orig_len >> 3;
+    let r = orig_len & 7;
+    let mut g = 0usize;
+    let mut spos = 0usize;
+
+    while g < q && stream.len() - spos >= MAX_GROUP_BYTES {
+        let win = &stream[spos..spos + MAX_GROUP_BYTES];
+        let mut lp = 0usize;
+        let mut syms = [0u8; 8];
+        for k in 0..8usize {
+            let entry = lut[(states[k] & RANS_MASK) as usize];
+            syms[k] = entry as u8;
+            let f = (entry >> 20) + 1;
+            let off = (entry >> 8) & RANS_MASK;
+            states[k] = f * (states[k] >> RANS_PROB_BITS) + off;
+        }
+        let dst_off = g << 3;
+        out[dst_off..dst_off + 8].copy_from_slice(&syms);
+        for st in &mut states {
+            if *st < RANS_L {
+                *st = (*st << 8) | (win[lp] as u32);
+                lp += 1;
+                if *st < RANS_L {
+                    *st = (*st << 8) | (win[lp] as u32);
+                    lp += 1;
+                }
+            }
+        }
+        spos += lp;
+        g += 1;
+    }
+
+    while g < q {
+        let dst_off = g << 3;
+        for k in 0..8usize {
+            let entry = lut[(states[k] & RANS_MASK) as usize];
+            out[dst_off + k] = dec_step_checked(entry, &mut states[k], stream, &mut spos)?;
+        }
+        g += 1;
+    }
+
+    if r > 0 {
+        let dst_off = q << 3;
+        for k in 0..r {
+            let entry = lut[(states[k] & RANS_MASK) as usize];
+            out[dst_off + k] = dec_step_checked(entry, &mut states[k], stream, &mut spos)?;
+        }
+    }
+
+    if spos != stream.len() || states != [RANS_L; 8] {
+        return Err(make_err(8, "final rANS state or stream cursor mismatch"));
+    }
+    Ok(out)
+}
