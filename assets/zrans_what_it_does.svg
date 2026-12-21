@@ -32,7 +32,7 @@
 
 <!-- Title -->
 <text x="32" y="38" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="700">zero-rans (ZRANS): One Pure-Integer Codec for Live Tunnels &amp; Deep Archives</text>
-<text x="32" y="61" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">0 external crates  |  #![no_std] + alloc  |  #![forbid(unsafe_code)]  |  0 floats  |  Single wire format: MAGIC_ZRANS</text>
+<text x="32" y="61" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">Rattle .rt cores (rans8 + socket_lz2d)  |  0 external crates  |  #![forbid(unsafe_code)]  |  76.5 KB Wasm32 (0 imports)</text>
 
 <!-- LEFT COLUMN: INPUTS -->
 <text x="32" y="96" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5" font-weight="700">1. ANY INPUT BYTE STREAM (0 HINTS)</text>

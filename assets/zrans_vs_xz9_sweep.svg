@@ -23,7 +23,7 @@
 
 <!-- Header -->
 <text x="32" y="38" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="700">Smaller Than xz -9 Across 20/20 Lossless Workloads (Zero Hints)</text>
-<text x="32" y="61" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">Compressed size relative to xz -9 (100% dashed line = xz -9; shorter green bar = smaller file)  |  Bit-exact verified</text>
+<text x="32" y="61" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">Compressed size vs xz -9 (shorter green bar = smaller)  |  Rattle .rt verified + Q46 Barrett self-opt  |  Bit-exact</text>
 
 <!-- LEFT PANEL: SIZE VS XZ-9 -->
 <rect x="28" y="80" width="654" height="394" rx="11" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>

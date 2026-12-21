@@ -7,7 +7,7 @@
 </defs>
 <rect width="1120" height="560" rx="14" fill="url(#bg)"/>
 <text x="32" y="40" fill="#f8fafc" font-family="monospace" font-size="20" font-weight="bold">Nibble (zero-rans): 12/12 Sweep vs zstd -19, Power-of-Two Bit-Slicing &amp; zero-cc</text>
-<text x="32" y="62" fill="#94a3b8" font-family="monospace" font-size="12">Zen 2 Ryzen 9 3900X | 13 files / 9.2K LOC / 0 clones | 0 crates | zero-check: 0 err/warn 11/11 | zero-cc: 51/51, 0 spills</text>
+<text x="32" y="62" fill="#94a3b8" font-family="monospace" font-size="12">Zen 2 Ryzen 9 3900X | Rattle .rt cores (rans8 + socket_lz2d) | zero-build + 76.5 KB Wasm32 (12.83 GB/s) | 0 spills</text>
 <rect x="24" y="78" width="532" height="460" rx="10" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
 <text x="42" y="104" fill="#e2e8f0" font-family="monospace" font-size="14" font-weight="bold">Payload Byte Reduction vs zstd -19 (12/12 Wins)</text>
 <text x="42" y="122" fill="#64748b" font-family="monospace" font-size="11">Cyan: Reversible Lifting | Green: Magnitude-Flow NC | Amber: 1D Source/Docs</text>

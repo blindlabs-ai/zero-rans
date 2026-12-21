@@ -30,7 +30,7 @@
 
 <!-- Header -->
 <text x="32" y="38" fill="#f8fafc" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="22" font-weight="700">Live Stateful Tunnel Performance &amp; Formally Verified Bare-Metal Kernels</text>
-<text x="32" y="61" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">16 MiB 70/20/10 mixed tunnel stream (left)  |  zero-check symbolic proofs + zero-cc direct AVX2 &amp; WASM32 codegen (right)</text>
+<text x="32" y="61" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5">16 MiB tunnel stream (left)  |  Rattle .rt AnTT proofs + zero AVX2 &amp; 76.5 KB Wasm32 (12.83 GB/s LZ2D) (right)</text>
 
 <!-- LEFT PANEL: STATEFUL TUNNEL -->
 <rect x="28" y="80" width="564" height="304" rx="11" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
