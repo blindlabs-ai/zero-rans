@@ -41,7 +41,8 @@ pub struct CpuProfile {
     #[doc = "CPUID vendor string (AuthenticAMD, GenuineIntel, or generic)."] pub vendor: String,
     #[doc = "CPUID family number (for example 6, 23, 25, 26)."] pub family: u32,
     #[doc = "Matching CPUID model numbers for this family."] pub models: Vec<u32>,
-    #[doc = "Per-core L1 data cache size in KiB (32 on Zen 1..4, 48 on Zen 5 / Ice Lake+)."] pub l1d_kib: usize,
+    #[doc = "Per-core L1D cache size in KiB (32 on Zen 1..4, 48 on Zen 5 / Ice Lake+)."]
+    pub l1d_kib: usize,
     #[doc = "Per-core L1 data cache associativity (8 or 12)."] pub l1d_ways: usize,
     #[doc = "Per-core private L2 cache size in KiB (512..2048)."] pub l2_kib: usize,
     #[doc = "Base L3 cache size per CCX in MiB."] pub l3_ccx_mib: usize,
@@ -78,6 +79,67 @@ impl ZenTuningPlan {
     pub const fn spin_iters(&self) -> usize { self.spin_iters }
 }
 
+/// Closed-form L1/L2/NC-table/parallelism tuning derivation kernel (`[l1d, l2, logi, phys]` -> 8 fields).
+/// @domain cfg: 0..=1048576, base: 0..=32
+#[inline]
+fn derive_tuning_plan_u32(cfg: &[u32; 4], base: &[u32; 4], out: &mut [u32; 8]) {
+    let l1_units = cfg[0] >> 3;
+    let l1_tile = (if l1_units > 0 { l1_units } else { 1 }) << 12;
+    let lg = cfg[1] >= 1024;
+    let lg_add = if lg { 1u32 } else { 0u32 };
+    let l2_block = if lg { 262_144u32 } else { 131_072u32 };
+    let half_logi = cfg[2] >> 1;
+    let phys_raw = if cfg[3] > 0 { cfg[3] } else if half_logi > 0 { half_logi } else { 1 };
+    let threads = if phys_raw < 1 { 1 } else if phys_raw > 64 { 64 } else { phys_raw };
+    out[0] = l1_tile;
+    out[1] = l2_block;
+    for k in 0..4usize {
+        out[2 + k] = base[k] + lg_add;
+    }
+    out[6] = l2_block << 1;
+    out[7] = threads;
+}
+
+/// Calibrated `PAUSE` spin-wait iteration count targeting ~15 us before Condvar park.
+/// @domain pause_cycles: 16..=4096
+#[inline]
+const fn calc_spin_iters(pause_cycles: usize) -> usize {
+    let iters = 30_000 / pause_cycles;
+    if iters < 64 { 64 } else { iters }
+}
+
+/// Estimate physical core count bounded to `[1, logical]`.
+/// @domain cpu_cores: 0..=1024, sockets: 1..=16, logical: 1..=4096
+#[inline]
+const fn calc_phys_cores(cpu_cores: u32, sockets: u32, logical: u32) -> u32 {
+    let raw = if cpu_cores > 0 { cpu_cores.wrapping_mul(sockets) } else { logical >> 1 };
+    let p = if raw > 0 { raw } else { 1 };
+    if p < logical { p } else { logical }
+}
+
+const FALLBACK_NAMES: [&str; 7] = [
+    "", "zen5_turin", "zen4_genoa", "zen3_milan", "zen2_rome",
+    "intel_icelake_sp", "intel_skylake_sp",
+];
+
+/// Map `(vendor_code, family, simd_bits)` to a canonical fallback profile index (`0..=6`).
+/// @domain vendor_code: 0..=2, family: 0..=64, simd_bits: 0..=3
+#[inline]
+const fn classify_cpu_fallback_id(vendor_code: u32, family: u32, simd_bits: u32) -> u32 {
+    let has_avx2 = (simd_bits & 1) != 0;
+    let has_avx512f = (simd_bits & 2) != 0;
+    if vendor_code == 1 {
+        if family == 26 { 1 }
+        else if family == 25 { if has_avx512f { 2 } else { 3 } }
+        else if family == 23 { 4 }
+        else { 0 }
+    } else if vendor_code == 2 && family == 6 {
+        if has_avx512f { 5 } else if has_avx2 { 6 } else { 0 }
+    } else {
+        0
+    }
+}
+
 impl CpuProfile {
     /// Construct a conservative generic profile when no Zen/EPYC or Xeon family matches.
     #[must_use]
@@ -94,20 +156,24 @@ impl CpuProfile {
     }
     /// Calibrated `PAUSE` spin iterations targeting ~15 us before Condvar park.
     #[must_use]
-    pub fn spin_iters(&self) -> usize { (30_000 / self.pause_cycles.max(16)).max(64) }
+    pub fn spin_iters(&self) -> usize { calc_spin_iters(self.pause_cycles.max(16).min(4096)) }
     /// Derive closed-form L1/L2/NC-table/parallelism tuning parameters from this CPU profile.
     #[must_use]
     pub fn tuning_plan(&self) -> ZenTuningPlan {
-        let l1_tile_bytes = (self.l1d_kib.saturating_mul(512) / 4096).max(1).saturating_mul(4096);
-        let lg = self.l2_kib >= 1024;
-        let l2_block_bytes = if lg { 262_144 } else { 131_072 };
-        let phys = if self.physical_cores > 0 { self.physical_cores } else { (self.logical_cpus / 2).max(1) };
+        let cfg = [
+            self.l1d_kib.min(1_048_576) as u32,
+            self.l2_kib.min(1_048_576) as u32,
+            self.logical_cpus.min(1_048_576) as u32,
+            self.physical_cores.min(1_048_576) as u32,
+        ];
+        const BASE_LOG2: [u32; 4] = [9, 8, 15, 14];
+        let mut plan = [0u32; 8];
+        derive_tuning_plan_u32(&cfg, &BASE_LOG2, &mut plan);
         ZenTuningPlan {
-            l1_tile_bytes, l2_block_bytes,
-            nc_o2_log2: if lg { 10 } else { 9 }, nc_o3_log2: if lg { 9 } else { 8 },
-            l2_hash4_bits: if lg { 16 } else { 15 }, l2_hash6_bits: if lg { 15 } else { 14 },
-            parallel_threshold_bytes: l2_block_bytes.saturating_mul(2),
-            max_threads: phys.max(1).min(64),
+            l1_tile_bytes: plan[0] as usize, l2_block_bytes: plan[1] as usize,
+            nc_o2_log2: plan[2] as u8, nc_o3_log2: plan[3] as u8,
+            l2_hash4_bits: plan[4], l2_hash6_bits: plan[5],
+            parallel_threshold_bytes: plan[6] as usize, max_threads: plan[7] as usize,
             spin_iters: self.spin_iters(),
         }
     }
@@ -120,11 +186,13 @@ pub fn parse_cpu_specs(spec_text: &str) -> Vec<CpuProfile> {
     let (mut profiles, mut cur) = (Vec::new(), None::<CpuProfile>);
     for line in spec_text.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') { continue; }
-        if line.starts_with('[') && line.ends_with(']') && line.len() >= 3 {
-            if let Some(prev) = cur.take() { profiles.push(prev); }
-            let mut p = CpuProfile::generic(1, 1);
-            p.name = String::from(line[1..line.len() - 1].trim());
-            cur = Some(p);
+        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if !inner.is_empty() {
+                if let Some(prev) = cur.take() { profiles.push(prev); }
+                let mut p = CpuProfile::generic(1, 1);
+                p.name = String::from(inner.trim());
+                cur = Some(p);
+            }
         } else if let (Some((k, v)), Some(p)) = (line.split_once('='), cur.as_mut()) {
             let (k, v) = (k.trim(), v.trim());
             match k {
@@ -185,18 +253,20 @@ fn parse_proc_cpuinfo(text: &str) -> ProcCpuInfo {
 }
 fn match_profile_from_cpuinfo(specs: &[CpuProfile], info: &ProcCpuInfo, logical: usize) -> CpuProfile {
     let logi = logical.max(1);
-    let phys = if info.cpu_cores > 0 { info.cpu_cores.saturating_mul(info.socket_count) } else { logi / 2 }
-        .max(1).min(logi);
-    if info.vendor_id == "AuthenticAMD" || info.vendor_id == "GenuineIntel" {
-        let fb = match (info.vendor_id.as_str(), info.family) {
-            ("AuthenticAMD", 26) => "zen5_turin",
-            ("AuthenticAMD", 25) if info.has_avx512f => "zen4_genoa",
-            ("AuthenticAMD", 25) => "zen3_milan",
-            ("AuthenticAMD", 23) => "zen2_rome",
-            ("GenuineIntel", 6) if info.has_avx512f => "intel_icelake_sp",
-            ("GenuineIntel", 6) if info.has_avx2 => "intel_skylake_sp",
-            _ => "",
-        };
+    let phys = calc_phys_cores(
+        info.cpu_cores.min(1024) as u32,
+        info.socket_count.max(1).min(16) as u32,
+        logi.min(4096) as u32,
+    ) as usize;
+    let vendor_code = match info.vendor_id.as_str() {
+        "AuthenticAMD" => 1u32,
+        "GenuineIntel" => 2u32,
+        _ => 0u32,
+    };
+    if vendor_code != 0 {
+        let simd_bits = u32::from(info.has_avx2) | (u32::from(info.has_avx512f) << 1);
+        let fb_id = classify_cpu_fallback_id(vendor_code, info.family.min(64), simd_bits) as usize;
+        let fb = FALLBACK_NAMES[fb_id];
         let found = specs
             .iter()
             .find(|p| p.vendor == info.vendor_id && p.family == info.family && p.models.contains(&info.model))

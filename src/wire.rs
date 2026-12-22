@@ -37,47 +37,150 @@ const fn crc32_bit_step(crc: u32) -> u32 {
     if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 }
 }
 
-const fn build_crc32_tables() -> [[u32; 256]; 8] {
-    let mut t = [[0u32; 256]; 8];
+/// Compute 8 bit-steps of IEEE 802.3 reversed CRC-32 polynomial division for one byte.
+/// @domain byte: 0..=255
+#[inline]
+const fn crc32_byte_bits(byte: u32) -> u32 {
+    let c0 = crc32_bit_step(byte);
+    let c1 = crc32_bit_step(c0);
+    let c2 = crc32_bit_step(c1);
+    let c3 = crc32_bit_step(c2);
+    let c4 = crc32_bit_step(c3);
+    let c5 = crc32_bit_step(c4);
+    let c6 = crc32_bit_step(c5);
+    crc32_bit_step(c6)
+}
+
+/// One table-chaining step for slice-by-8 CRC-32 LUT construction.
+/// @domain prev: 0..=4294967295, t0: 0..=4294967295
+#[inline]
+const fn crc32_table_chain(prev: u32, t0: u32) -> u32 { (prev >> 8) ^ t0 }
+
+const fn build_crc32_tables() -> [u32; 2048] {
+    let mut t = [0u32; 2048];
     let mut i = 0usize;
     while i < 256 {
-        let (mut crc, mut bit) = (i as u32, 0usize);
-        while bit < 8 { crc = crc32_bit_step(crc); bit += 1; }
-        t[0][i] = crc;
+        t[i] = crc32_byte_bits(i as u32);
         i += 1;
     }
-    let mut lane = 1usize;
-    while lane < 8 {
-        let mut j = 0usize;
-        while j < 256 {
-            let prev = t[lane - 1][j];
-            t[lane][j] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
-            j += 1;
-        }
-        lane += 1;
+    let mut idx = 0usize;
+    while idx < 1792 {
+        let prev = t[idx];
+        t[idx + 256] = crc32_table_chain(prev, t[(prev & 0xFF) as usize]);
+        idx += 1;
     }
     t
 }
 
-static CRC32_TABLES: [[u32; 256]; 8] = build_crc32_tables();
+static CRC32_TABLES: [u32; 2048] = build_crc32_tables();
+
+/// Advance inverted IEEE 802.3 CRC-32 accumulator by 64 bytes (4x 16-byte unrolled slice-by-8).
+#[inline(always)]
+fn crc32_slice8_x8_step(chunk: &[u8; 64], lut: &[u32; 2048], state: &mut [u32; 1]) {
+    let mut crc = state[0];
+    for k in 0..4usize {
+        let b0 = k * 16;
+        let w0 = (chunk[b0] as u32)
+            | ((chunk[b0 + 1] as u32) << 8)
+            | ((chunk[b0 + 2] as u32) << 16)
+            | ((chunk[b0 + 3] as u32) << 24);
+        let w1 = (chunk[b0 + 4] as u32)
+            | ((chunk[b0 + 5] as u32) << 8)
+            | ((chunk[b0 + 6] as u32) << 16)
+            | ((chunk[b0 + 7] as u32) << 24);
+        let lo0 = crc ^ w0;
+        crc = lut[1792 + ((lo0 & 255) as usize)]
+            ^ lut[1536 + (((lo0 >> 8) & 255) as usize)]
+            ^ lut[1280 + (((lo0 >> 16) & 255) as usize)]
+            ^ lut[1024 + (((lo0 >> 24) & 255) as usize)]
+            ^ lut[768 + ((w1 & 255) as usize)]
+            ^ lut[512 + (((w1 >> 8) & 255) as usize)]
+            ^ lut[256 + (((w1 >> 16) & 255) as usize)]
+            ^ lut[((w1 >> 24) & 255) as usize];
+        let b1 = b0 + 8;
+        let w2 = (chunk[b1] as u32)
+            | ((chunk[b1 + 1] as u32) << 8)
+            | ((chunk[b1 + 2] as u32) << 16)
+            | ((chunk[b1 + 3] as u32) << 24);
+        let w3 = (chunk[b1 + 4] as u32)
+            | ((chunk[b1 + 5] as u32) << 8)
+            | ((chunk[b1 + 6] as u32) << 16)
+            | ((chunk[b1 + 7] as u32) << 24);
+        let lo1 = crc ^ w2;
+        crc = lut[1792 + ((lo1 & 255) as usize)]
+            ^ lut[1536 + (((lo1 >> 8) & 255) as usize)]
+            ^ lut[1280 + (((lo1 >> 16) & 255) as usize)]
+            ^ lut[1024 + (((lo1 >> 24) & 255) as usize)]
+            ^ lut[768 + ((w3 & 255) as usize)]
+            ^ lut[512 + (((w3 >> 8) & 255) as usize)]
+            ^ lut[256 + (((w3 >> 16) & 255) as usize)]
+            ^ lut[((w3 >> 24) & 255) as usize];
+    }
+    state[0] = crc;
+}
+
+/// Advance inverted IEEE 802.3 CRC-32 accumulator by 8 bytes using flat slice-by-8 LUT.
+#[inline(always)]
+fn crc32_slice8_step(chunk: &[u8; 8], lut: &[u32; 2048], state: &mut [u32; 1]) {
+    let w0 = (chunk[0] as u32)
+        | ((chunk[1] as u32) << 8)
+        | ((chunk[2] as u32) << 16)
+        | ((chunk[3] as u32) << 24);
+    let w1 = (chunk[4] as u32)
+        | ((chunk[5] as u32) << 8)
+        | ((chunk[6] as u32) << 16)
+        | ((chunk[7] as u32) << 24);
+    let lo = state[0] ^ w0;
+    let hi = w1;
+    state[0] = lut[1792 + ((lo & 255) as usize)]
+        ^ lut[1536 + (((lo >> 8) & 255) as usize)]
+        ^ lut[1280 + (((lo >> 16) & 255) as usize)]
+        ^ lut[1024 + (((lo >> 24) & 255) as usize)]
+        ^ lut[768 + ((hi & 255) as usize)]
+        ^ lut[512 + (((hi >> 8) & 255) as usize)]
+        ^ lut[256 + (((hi >> 16) & 255) as usize)]
+        ^ lut[((hi >> 24) & 255) as usize];
+}
+
+/// Advance inverted IEEE 802.3 CRC-32 accumulator by `len` tail bytes (`0..=8`).
+/// @domain len: 0..=8
+#[inline(always)]
+fn crc32_tail8_step(bytes: &[u8; 8], len: u32, lut: &[u32; 2048], state: &mut [u32; 1]) {
+    let mut crc = state[0];
+    for k in 0..8usize {
+        if (k as u32) < len {
+            let b = bytes[k] as u32;
+            crc = (crc >> 8) ^ lut[((crc ^ b) & 255) as usize];
+        } else {
+            crc = crc;
+        }
+    }
+    state[0] = crc;
+}
 
 /// Update a running inverted IEEE 802.3 CRC-32 accumulator (slice-by-8, zero unsafe).
 #[inline]
-pub(crate) fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(8);
-    for c in chunks.by_ref() {
-        let lo = crc ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
-        let t = &CRC32_TABLES;
-        crc = t[7][(lo & 255) as usize] ^ t[6][((lo >> 8) & 255) as usize]
-            ^ t[5][((lo >> 16) & 255) as usize] ^ t[4][((lo >> 24) & 255) as usize]
-            ^ t[3][(hi & 255) as usize] ^ t[2][((hi >> 8) & 255) as usize]
-            ^ t[1][((hi >> 16) & 255) as usize] ^ t[0][((hi >> 24) & 255) as usize];
+pub(crate) fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    let mut chunks64 = data.chunks_exact(64);
+    let mut st = [crc];
+    for c in chunks64.by_ref() {
+        let mut blk = [0u8; 64];
+        blk.copy_from_slice(c);
+        crc32_slice8_x8_step(&blk, &CRC32_TABLES, &mut st);
     }
-    for &b in chunks.remainder() {
-        crc = (crc >> 8) ^ CRC32_TABLES[0][((crc ^ u32::from(b)) & 255) as usize];
+    let mut chunks8 = chunks64.remainder().chunks_exact(8);
+    for c in chunks8.by_ref() {
+        let mut blk = [0u8; 8];
+        blk.copy_from_slice(c);
+        crc32_slice8_step(&blk, &CRC32_TABLES, &mut st);
     }
-    crc
+    let rem = chunks8.remainder();
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        crc32_tail8_step(&tail, rem.len() as u32, &CRC32_TABLES, &mut st);
+    }
+    st[0]
 }
 
 /// Compute standard IEEE 802.3 CRC-32 (slice-by-8, zero unsafe).
@@ -149,19 +252,94 @@ impl core::error::Error for Error {}
 /// Result alias for `zero-rans` fallible operations.
 pub type Result<T> = core::result::Result<T, Error>;
 
+/// Unpack 4 LEB128 payload lanes shifted by `(step0 + k) * 7` (`out[k] = (chunk[k] & 0x7F) << sh`).
+/// @domain step0: 0..=8
+#[inline]
+fn unpack_varint_lanes4_core(chunk: &[u8; 4], step0: u32, out: &mut [u64; 4]) {
+    for k in 0..4usize {
+        let sh = ((step0 + (k as u32)) * 7) & 63;
+        out[k] = ((chunk[k] & 0x7F) as u64) << sh;
+    }
+}
+
+/// Classify a single LEB128 byte at index `cur` (`0`: continue, `1`: finish, `2`: corrupt).
+/// @domain b: 0..=255, cur: 0..=11, max_b: 5..=10, top: 0..=255
+#[inline]
+const fn varint_byte_status(b: u32, cur: u32, max_b: u32, top: u32) -> u32 {
+    if cur >= max_b {
+        2
+    } else if (cur + 1 == max_b && (b & top) != 0) || (cur > 0 && b == 0) {
+        2
+    } else if (b & 0x80) == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Reduce 4 per-lane LEB128 status codes into `[consumed, status]` (`0` cont, `1` done, `2` corrupt).
+/// @domain take: 1..=4
+#[inline]
+fn reduce_varint_status4_core(st: &[u32; 4], take: u32, out: &mut [u32; 2]) {
+    let mut consumed = 0u32;
+    let mut status = 0u32;
+    for k in 0..4usize {
+        let active = (status == 0) & ((k as u32) < take);
+        let s = st[k];
+        if active {
+            consumed += if s == 2 { 0u32 } else { 1u32 };
+            status = s;
+        }
+    }
+    out[0] = consumed;
+    out[1] = status;
+}
+
+/// Accumulate `count` (`0..=4`) pre-shifted LEB128 lanes into `acc[0]`.
+/// @domain count: 0..=4
+#[inline]
+fn fold_varint_lanes4_core(lanes: &[u64; 4], count: u32, acc: &mut [u64; 1]) {
+    let mut v = acc[0];
+    for k in 0..4usize {
+        if (k as u32) < count {
+            v |= lanes[k];
+        }
+    }
+    acc[0] = v;
+}
+
+#[inline]
+fn read_varint_step4<const MAX_B: usize, const TOP: u8>(
+    data: &[u8], pos: &mut usize, step: usize, acc: &mut [u64; 1],
+) -> Result<bool> {
+    if step >= MAX_B { return Err(Error::CorruptState); }
+    let take = data.len().saturating_sub(*pos).min(4);
+    if take == 0 { return Err(Error::TruncatedStream); }
+    let mut chunk = [0u8; 4];
+    chunk[..take].copy_from_slice(&data[*pos..*pos + take]);
+    let mut lanes = [0u64; 4];
+    unpack_varint_lanes4_core(&chunk, step as u32, &mut lanes);
+    let (su, mb, tp) = (step as u32, MAX_B as u32, u32::from(TOP));
+    let st4 = [
+        varint_byte_status(u32::from(chunk[0]), su, mb, tp),
+        varint_byte_status(u32::from(chunk[1]), su + 1, mb, tp),
+        varint_byte_status(u32::from(chunk[2]), su + 2, mb, tp),
+        varint_byte_status(u32::from(chunk[3]), su + 3, mb, tp),
+    ];
+    let mut st = [0u32; 2];
+    reduce_varint_status4_core(&st4, take as u32, &mut st);
+    if st[1] == 2 { return Err(Error::CorruptState); }
+    *pos = pos.checked_add(st[0] as usize).ok_or(Error::TruncatedStream)?;
+    fold_varint_lanes4_core(&lanes, st[0], acc);
+    Ok(st[1] == 1)
+}
+
 #[inline]
 fn read_varint_bounded<const MAX_B: usize, const TOP: u8>(data: &[u8], pos: &mut usize) -> Result<u64> {
-    let (mut acc, mut step) = (0u64, 0usize);
-    while step < MAX_B {
-        let b = *data.get(*pos).ok_or(Error::TruncatedStream)?;
-        *pos = pos.checked_add(1).ok_or(Error::TruncatedStream)?;
-        if (step == MAX_B - 1 && (b & TOP) != 0) || (step > 0 && b == 0) {
-            return Err(Error::CorruptState);
-        }
-        acc |= u64::from(b & 0x7F) << ((step as u32).wrapping_mul(7) & 63);
-        if (b & 0x80) == 0 { return Ok(acc); }
-        step = step.wrapping_add(1);
-    }
+    let mut acc = [0u64; 1];
+    if read_varint_step4::<MAX_B, TOP>(data, pos, 0, &mut acc)? { return Ok(acc[0]); }
+    if read_varint_step4::<MAX_B, TOP>(data, pos, 4, &mut acc)? { return Ok(acc[0]); }
+    if read_varint_step4::<MAX_B, TOP>(data, pos, 8, &mut acc)? { return Ok(acc[0]); }
     Err(Error::CorruptState)
 }
 
@@ -170,14 +348,39 @@ fn read_varint_bounded<const MAX_B: usize, const TOP: u8>(data: &[u8], pos: &mut
 pub(crate) fn read_varint_u64(data: &[u8], pos: &mut usize) -> Result<u64> {
     read_varint_bounded::<10, 0xFE>(data, pos)
 }
+/// Encode up to 4 bytes of unsigned LEB128 into a fixed stack chunk (`meta = [next_val, len]`).
+#[inline]
+fn encode_varint_chunk4(val: &[u64; 1], out: &mut [u8; 4], meta: &mut [u64; 2]) {
+    let mut v = val[0];
+    let mut count = 0u64;
+    let mut active = 1u64;
+    for i in 0..4 {
+        let lo = (v & 0x7F) as u8;
+        let next = v >> 7;
+        let cont = if next != 0 { 0x80u8 } else { 0u8 };
+        out[i] = lo | cont;
+        count = count.wrapping_add(active);
+        active = if next != 0 { active } else { 0 };
+        v = next;
+    }
+    meta[0] = v;
+    meta[1] = count;
+}
+
 /// Append canonical unsigned LEB128 `u64` to `out`.
 #[inline]
-pub(crate) fn write_varint_u64(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7F) as u8;
-        value >>= 7;
-        out.push(if value == 0 { byte } else { byte | 0x80 });
-        if value == 0 { break; }
+pub(crate) fn write_varint_u64(out: &mut Vec<u8>, value: u64) {
+    let mut buf = [0u8; 4];
+    let mut meta = [0u64; 2];
+    encode_varint_chunk4(&[value], &mut buf, &mut meta);
+    out.extend_from_slice(&buf[..meta[1] as usize]);
+    if meta[0] != 0 {
+        encode_varint_chunk4(&[meta[0]], &mut buf, &mut meta);
+        out.extend_from_slice(&buf[..meta[1] as usize]);
+    }
+    if meta[0] != 0 {
+        encode_varint_chunk4(&[meta[0]], &mut buf, &mut meta);
+        out.extend_from_slice(&buf[..meta[1] as usize]);
     }
 }
 /// Append canonical unsigned LEB128 `u32` to `out`.
@@ -190,28 +393,22 @@ pub(crate) fn write_substream(out: &mut Vec<u8>, payload: &[u8]) -> Result<()> {
     out.extend_from_slice(payload);
     Ok(())
 }
-/// Partition `0..len` into contiguous `(start, chunk_len)` slices of at most `max_chunk` bytes.
+
+/// Compute `(start, chunk_len)` for partition `k` given `(base, rem)`.
+/// @domain base: 0..=16777216, rem: 0..=15, k: 0..=15
 #[inline]
-pub(crate) fn chunk_bounds(len: usize, max_chunk: usize) -> Vec<(usize, usize)> {
-    let (step, mut start) = (max_chunk.max(1), 0usize);
-    let mut out = Vec::with_capacity(len.div_ceil(step));
-    while start < len {
-        let take = (len - start).min(step);
-        out.push((start, take));
-        start += take;
-    }
-    out
+const fn balanced_chunk_bounds(base: usize, rem: usize, k: usize) -> (usize, usize) {
+    let extra = if k < rem { k } else { rem };
+    let start = k.wrapping_mul(base).wrapping_add(extra);
+    let take = base.wrapping_add(if k < rem { 1 } else { 0 });
+    (start, take)
 }
+
 /// Partition `0..len` into `N` balanced contiguous `(start, chunk_len)` slices.
 #[inline]
 pub(crate) fn balanced_chunks<const N: usize>(len: usize) -> [(usize, usize); N] {
-    let (base, rem, mut cursor) = (len / N, len % N, 0usize);
-    core::array::from_fn(|k| {
-        let take = base + usize::from(k < rem);
-        let pair = (cursor, take);
-        cursor += take;
-        pair
-    })
+    let (base, rem) = (len / N, len % N);
+    core::array::from_fn(|k| balanced_chunk_bounds(base, rem, k))
 }
 
 /// Cursor helper for fail-closed reading of framed binary streams.
@@ -259,7 +456,6 @@ pub(crate) fn expect_magic(reader: &mut Reader<'_>, expected: &[u8; 4]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
     #[test]
     fn crc32_and_varint_roundtrips() {
         assert_eq!((crc32_ieee(b"123456789"), crc32_ieee(b"")), (0xCBF4_3926, 0));
@@ -274,6 +470,6 @@ mod tests {
             write_varint_u64(&mut b, v);
             assert_eq!((read_varint_u64(&b, &mut p), p), (Ok(v), b.len()));
         }
-        assert_eq!(chunk_bounds(10, 4), vec![(0, 4), (4, 4), (8, 2)]);
+        assert_eq!(balanced_chunks::<3>(10), [(0, 4), (4, 3), (7, 3)]);
     }
 }

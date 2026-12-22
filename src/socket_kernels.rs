@@ -83,6 +83,30 @@ pub fn nc_mix3_prob12_8(
     }
 }
 
+/// Branchless 8-lane horizontal tag ballot returning an 8-bit hit mask (`0..=255`).
+#[inline(always)]
+pub fn probe_tag8_ballot(
+    slots: &[u32; 8], mask: &[u32; 1], tag: &[u32; 1], out_mask: &mut [u32; 1],
+) {
+    let (m_val, t_val) = (mask[0], tag[0]);
+    let mut bits = 0u32;
+    for k in 0..8usize {
+        bits |= (((slots[k] & m_val) == t_val) as u32) << k;
+    }
+    out_mask[0] = bits;
+}
+
+/// Branchless 32-byte horizontal prefix-match length returning `0..=32`.
+#[inline]
+pub fn match_eq32_len(a: &[u8; 32], b: &[u8; 32], out_len: &mut [u32; 1]) {
+    let mut eq_mask = 0u32;
+    for k in 0..32usize {
+        eq_mask |= ((a[k] == b[k]) as u32) << k;
+    }
+    let diff = ((!eq_mask) as u64) | (1u64 << 32);
+    out_len[0] = diff.trailing_zeros() as u32;
+}
+
 /// Scalar Paeth predictor bit-identical to [`paeth_pred8`].
 /// @domain w: 0..=255, n: 0..=255, nw: 0..=255
 #[inline]
@@ -234,3 +258,73 @@ def_batch_dispatches!(
     ("Batch `nc_hash_o2_8`.", run_nc_hash_o2_8_batch, nc_hash_o2_8_batch, nc_hash_o2_8, (p2, p1)),
     ("Batch `nc_hash4_8`.", run_nc_hash4_8_batch, nc_hash4_8_batch, nc_hash4_8, (b0, b1, b2, b3)),
 );
+
+macro_rules! def_horiz_dispatches {
+    ($(($doc:expr, $run:ident, $field:ident, ($($arg:ident: $ty:ty),+), ($($pass:expr),+))),+ $(,)?) => {$(
+        #[doc = $doc]
+        #[inline(always)]
+        #[must_use]
+        pub fn $run($($arg: $ty),+) -> u32 {
+            let mut out = [0u32];
+            #[cfg(all(feature = "zero-cc-native", target_arch = "x86_64", unix))]
+            zcc_native::$field($($pass),+, &mut out);
+            #[cfg(not(all(feature = "zero-cc-native", target_arch = "x86_64", unix)))]
+            $field($($pass),+, &mut out);
+            out[0]
+        }
+    )+};
+}
+
+def_horiz_dispatches!(
+    (
+        "Dispatch `probe_tag8_ballot`, returning the 8-bit hit mask (`0..=255`).",
+        run_probe_tag8_ballot, probe_tag8_ballot,
+        (slots: &[u32; 8], mask: u32, tag: u32), (slots, &[mask], &[tag])
+    ),
+    (
+        "Dispatch `match_eq32_len`, returning the common prefix length (`0..=32`).",
+        run_match_eq32_len, match_eq32_len, (a: &[u8; 32], b: &[u8; 32]), (a, b)
+    ),
+);
+
+#[cfg(test)]
+mod tests {
+    use super::{match_eq32_len, probe_tag8_ballot, run_match_eq32_len, run_probe_tag8_ballot};
+
+    #[test]
+    fn probe_tag8_ballot_matches_oracle() {
+        let mask = 0xFFF0_0000u32;
+        let tag = 0x5A30_0000u32;
+        for pattern in 0u32..256 {
+            let mut slots = [0u32; 8];
+            for (k, slot) in slots.iter_mut().enumerate() {
+                let hi = if ((pattern >> k) & 1) != 0 { tag } else { 0xA120_0000u32 };
+                *slot = hi | ((k as u32) * 17 + 3);
+            }
+            let mut pure_out = [0u32];
+            probe_tag8_ballot(&slots, &[mask], &[tag], &mut pure_out);
+            assert_eq!(pure_out[0], pattern);
+            assert_eq!(run_probe_tag8_ballot(&slots, mask, tag), pattern);
+        }
+        assert_eq!(run_probe_tag8_ballot(&[0xDEAD_BEEF; 8], 0, 0), 0xFF);
+        assert_eq!(run_probe_tag8_ballot(&[0xDEAD_BEEF; 8], 0, 1), 0);
+    }
+
+    #[test]
+    fn match_eq32_len_covers_all_prefix_lengths() {
+        let base = [0x41u8; 32];
+        for len in 0usize..=32 {
+            let mut other = base;
+            if len < 32 {
+                other[len] ^= 0x01;
+                if len + 3 < 32 {
+                    other[len + 3] ^= 0x80;
+                }
+            }
+            let mut pure_out = [0u32];
+            match_eq32_len(&base, &other, &mut pure_out);
+            assert_eq!(pure_out[0], len as u32);
+            assert_eq!(run_match_eq32_len(&base, &other), len as u32);
+        }
+    }
+}

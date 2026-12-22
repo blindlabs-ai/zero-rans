@@ -28,7 +28,7 @@ version = "0.2.1"
 
 [[package]]
 name = "zero-rans"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "bwt_stride_rt",
  "lz_wire_rt",

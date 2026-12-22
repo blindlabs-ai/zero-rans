@@ -88,7 +88,10 @@ extern crate alloc;
 pub mod adaptive_stream;
 pub mod compact_v2;
 pub mod cpu_spec;
+pub mod crime_shield;
 pub mod encrypt_envelope;
+pub(crate) mod lz_fused_seq;
+pub(crate) mod lz_o1_rans;
 pub mod lz_split;
 pub mod nc_nibble;
 pub mod rans8;
@@ -108,6 +111,11 @@ pub use adaptive_stream::{
 pub use cpu_spec::{
     detect_host_profile, host_tuning_plan, parse_cpu_specs, profile_by_name, CpuProfile, SimdTier,
     ZenTuningPlan, EMBEDDED_AMD_ZEN_SPEC,
+};
+pub use crime_shield::{
+    open_zpe2, peek_zpe2_total_len, seal_secret_and_untrusted, Compartment, CrimeShield,
+    CrimeShieldConfig, DecodedCompartment, DomainTunnelDecoder, DomainTunnelEncoder, TrustClass,
+    MAGIC_PRE_ENCRYPT_V2,
 };
 pub use encrypt_envelope::{
     open_after_decryption, peek_envelope_orig_len, seal_for_encryption, EncryptProfile,
@@ -147,11 +155,13 @@ pub use socket_kernels::{
     SocketBatch4Fn, SocketBatchAccel, SocketMod256Fn, SocketPred3Fn, SocketZigzagFn,
 };
 pub use socket_lz2d::{
-    compress, compress_lz2d, compress_parallel, compress_socket_lz2d,
-    compress_socket_lz2d_with_effort, compress_socket_lz2d_with_profile, compress_with_arena,
-    compress_with_profile, compress_with_time_budget, decompress, decompress_lz2d,
-    decompress_socket_lz2d_with_limit, NibbleArena, SocketLz2dConfig, MAGIC_PARALLEL_BLOCKS,
-    MAGIC_SOCKET_LZ2D,
+    compress, compress_frame_isolated, compress_into_with_arena, compress_lz2d, compress_parallel,
+    compress_parallel_with_exec, compress_socket_lz2d, compress_socket_lz2d_with_effort,
+    compress_socket_lz2d_with_profile, compress_with_arena, compress_with_profile,
+    compress_with_time_budget, decompress, decompress_frame_isolated, decompress_into_with_arena,
+    decompress_into_with_arena_limit, decompress_lz2d, decompress_parallel_with_exec,
+    decompress_socket_lz2d_with_limit, padme_padded_len, FrameDisposition, NibbleArena,
+    SocketLz2dConfig, MAGIC_PARALLEL_BLOCKS, MAGIC_SOCKET_LZ2D,
 };
 pub use socket_rans::{
     decode_hybrid_uint_socket, decode_socket_8way, decode_socket_8way_with_limit,

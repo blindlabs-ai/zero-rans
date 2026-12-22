@@ -49,6 +49,99 @@ pub const fn l1_prior_divergence_bin(p: u16, q: u16) -> u32 {
     if p >= q { (p - q) as u32 } else { (q - p) as u32 }
 }
 
+/// 4-lane exact reciprocal-scaled Laplace frequency projection bounded in `1..=4096`.
+/// @domain counts: 0..=16777216, total: 256..=16777216, recip: 0..=34359738368
+#[inline]
+fn scale_laplace_row4_core(counts: &[u64; 4], total: u64, recip: u64, out: &mut [u16; 4]) {
+    for k in 0..4usize {
+        let c = counts[k];
+        let num = c << 12;
+        let q = (c * recip) >> 31;
+        let prod = q * total;
+        let rem = if prod <= num { num - prod } else { 0 };
+        let q_ex = q + if rem >= total { 1 } else { 0 };
+        let clamped = if q_ex < 1 { 1 } else if q_ex > 4096 { 4096 } else { q_ex };
+        out[k] = clamped as u16;
+    }
+}
+
+/// 8-lane EMA blend `(3 * prior + target + 2) >> 2` bounded in `1..=4096`.
+/// @domain prior: 1..=4096, target: 1..=4096
+#[inline]
+fn ema_blend_row8_core(prior: &[u16; 8], target: &[u16; 8], out: &mut [u16; 8]) {
+    for k in 0..8usize {
+        let b = (3 * (prior[k] as u32) + (target[k] as u32) + 2) >> 2;
+        out[k] = (if b < 1 { 1 } else if b > 4096 { 4096 } else { b }) as u16;
+    }
+}
+
+/// 8-lane L1 divergence accumulator `sum_k |a[k] - b[k]|`.
+/// @domain a: 1..=4096, b: 1..=4096, acc: 0..=2000000
+#[inline]
+fn l1_div_row8_core(a: &[u16; 8], b: &[u16; 8], acc: &mut [u32; 1]) {
+    let mut s = acc[0];
+    for k in 0..8usize {
+        let (p, q) = (a[k] as u32, b[k] as u32);
+        let d = if p >= q { p - q } else { q - p };
+        s += d;
+    }
+    acc[0] = s;
+}
+
+/// 8-lane floor-to-1 and sum reduction over frequency bins.
+/// @domain freqs: 0..=8192, acc: 0..=4000000
+#[inline]
+fn rescale_floor_sum8_core(freqs: &mut [u16; 8], acc: &mut [u32; 1]) {
+    let mut s = acc[0];
+    for k in 0..8usize {
+        let v = if freqs[k] < 1 { 1u16 } else { freqs[k] };
+        freqs[k] = v;
+        s += v as u32;
+    }
+    acc[0] = s;
+}
+
+/// 8-lane argmax tracker updating `(best_val, best_idx)` over strictly larger bins.
+/// @domain freqs: 0..=8192, base_idx: 0..=248, best: 0..=8192
+#[inline]
+fn argmax_u16_row8_core(freqs: &[u16; 8], base_idx: u32, best: &mut [u32; 2]) {
+    let mut bv = best[0];
+    let mut bi = best[1];
+    for k in 0..8usize {
+        let v = freqs[k] as u32;
+        if v > bv {
+            bv = v;
+            bi = base_idx + (k as u32);
+        } else {
+            bv = bv;
+        }
+    }
+    best[0] = bv;
+    best[1] = bi;
+}
+
+/// 8-lane sum reduction over `u64` histogram counts.
+/// @domain counts: 0..=268435456, acc: 0..=68719476736
+#[inline]
+fn sum_u64_row8_core(counts: &[u64; 8], acc: &mut [u64; 1]) {
+    let mut s = acc[0];
+    for k in 0..8usize {
+        s += counts[k];
+    }
+    acc[0] = s;
+}
+
+/// 8-lane little-endian `u16` byte packing kernel for mirrored state CRC-32.
+/// @domain src: 0..=65535
+#[inline]
+fn pack_u16_le8_core(src: &[u16; 8], dst: &mut [u8; 16]) {
+    for k in 0..8usize {
+        let v = src[k];
+        dst[k * 2] = (v & 0xFF) as u8;
+        dst[k * 2 + 1] = (v >> 8) as u8;
+    }
+}
+
 /// Self-maintaining `12-bit` normalized symbol distribution (`sum == 4096`, `freqs[s] >= 1`).
 #[derive(Debug, Clone)]
 pub struct AdaptivePrior256 {
@@ -73,14 +166,30 @@ impl AdaptivePrior256 {
     pub fn divergence_against(&self, obs_bytes: &[u8]) -> u32 {
         if obs_bytes.is_empty() { return 0; }
         let target = empirical_laplace_4096(obs_bytes);
-        self.freqs.iter().zip(&target).map(|(&p, &q)| l1_prior_divergence_bin(p, q)).sum()
+        let mut acc = [0u32; 1];
+        for blk in 0..32usize {
+            let off = blk * 8;
+            let a = &self.freqs[off..off + 8];
+            let b = &target[off..off + 8];
+            let a8 = [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]];
+            let b8 = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+            l1_div_row8_core(&a8, &b8, &mut acc);
+        }
+        acc[0]
     }
     /// Update prior via integer EMA against `obs_bytes` and rescale to exact sum `4096`.
     pub fn update_ema(&mut self, obs_bytes: &[u8]) -> Result<()> {
         if obs_bytes.is_empty() { return Ok(()); }
         let (target, mut blended) = (empirical_laplace_4096(obs_bytes), [1u16; 256]);
-        for (slot, (&p, &q)) in blended.iter_mut().zip(self.freqs.iter().zip(&target)) {
-            *slot = ema_freq_step(p, q);
+        for blk in 0..32usize {
+            let off = blk * 8;
+            let p = &self.freqs[off..off + 8];
+            let t = &target[off..off + 8];
+            let p8 = [p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]];
+            let t8 = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]];
+            let mut o8 = [1u16; 8];
+            ema_blend_row8_core(&p8, &t8, &mut o8);
+            blended[off..off + 8].copy_from_slice(&o8);
         }
         rescale_in_place_4096(&mut blended);
         self.model = RansModel::from_normalized(&blended, ScaleBits::Bits12)?;
@@ -90,23 +199,62 @@ impl AdaptivePrior256 {
 }
 fn empirical_laplace_4096(obs_bytes: &[u8]) -> [u16; 256] {
     let mut counts = [1u64; 256];
-    for &b in obs_bytes { counts[usize::from(b) & 255] += 16; }
-    let (total, mut out) = (counts.iter().sum::<u64>().max(1), [1u16; 256]);
-    for (slot, &c) in out.iter_mut().zip(&counts) {
-        *slot = ((c * u64::from(PRIOR_TOTAL_12)) / total).max(1).min(u64::from(PRIOR_TOTAL_12)) as u16;
+    for &b in obs_bytes { counts[usize::from(b)] += 16; }
+    let mut total_acc = [0u64; 1];
+    for blk in 0..32usize {
+        let off = blk * 8;
+        let c = &counts[off..off + 8];
+        let c8 = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+        sum_u64_row8_core(&c8, &mut total_acc);
+    }
+    let total = total_acc[0].max(256);
+    let mut out = [1u16; 256];
+    if total <= 16_777_216 {
+        let recip = (1u64 << 43) / total;
+        for blk in 0..64usize {
+            let off = blk * 4;
+            let c = &counts[off..off + 4];
+            let c4 = [c[0], c[1], c[2], c[3]];
+            let mut o4 = [1u16; 4];
+            scale_laplace_row4_core(&c4, total, recip, &mut o4);
+            out[off..off + 4].copy_from_slice(&o4);
+        }
+    } else {
+        let recip = (1u64 << 52) / total;
+        for (slot, &c) in out.iter_mut().zip(&counts) {
+            let q = (c.wrapping_mul(recip)) >> 40;
+            let num = c.wrapping_shl(12);
+            let prod = q.wrapping_mul(total);
+            let q_ex = q + u64::from(prod <= num && num - prod >= total);
+            *slot = q_ex.max(1).min(u64::from(PRIOR_TOTAL_12)) as u16;
+        }
     }
     rescale_in_place_4096(&mut out);
     out
 }
 fn rescale_in_place_4096(freqs: &mut [u16; 256]) {
-    let mut sum = 0i32;
-    for slot in freqs.iter_mut() { *slot = (*slot).max(1); sum += i32::from(*slot); }
-    let mut diff = i32::from(PRIOR_TOTAL_12) - sum;
+    let mut sum_acc = [0u32; 1];
+    for blk in 0..32usize {
+        let off = blk * 8;
+        let mut f8 = [
+            freqs[off], freqs[off + 1], freqs[off + 2], freqs[off + 3],
+            freqs[off + 4], freqs[off + 5], freqs[off + 6], freqs[off + 7],
+        ];
+        rescale_floor_sum8_core(&mut f8, &mut sum_acc);
+        freqs[off..off + 8].copy_from_slice(&f8);
+    }
+    let mut diff = i32::from(PRIOR_TOTAL_12) - (sum_acc[0] as i32);
     while diff != 0 {
-        let (mut best_idx, mut best_val) = (0usize, if diff > 0 { 0u16 } else { 1u16 });
-        for (i, &v) in freqs.iter().enumerate() { if v > best_val { (best_val, best_idx) = (v, i); } }
-        if diff < 0 && best_val <= 1 { break; }
-        if diff > 0 { freqs[best_idx] += 1; diff -= 1; } else { freqs[best_idx] -= 1; diff += 1; }
+        let mut best = [if diff > 0 { 0u32 } else { 1u32 }, 0u32];
+        for blk in 0..32usize {
+            let off = blk * 8;
+            let f = &freqs[off..off + 8];
+            let f8 = [f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]];
+            argmax_u16_row8_core(&f8, off as u32, &mut best);
+        }
+        if diff < 0 && best[0] <= 1 { break; }
+        let idx = best[1] as usize;
+        if diff > 0 { freqs[idx] += 1; diff -= 1; } else { freqs[idx] -= 1; diff += 1; }
     }
 }
 
@@ -203,8 +351,18 @@ impl RateControlState {
     pub fn state_digest(&self) -> u32 {
         let mut crc = crc32_update(0xFFFF_FFFFu32, &self.epoch_frames.to_le_bytes());
         crc = crc32_update(crc, &self.refresh_cursor.to_le_bytes());
+        let mut raw = [0u8; 512];
         for prior in &self.priors {
-            for &f in prior.freqs() { crc = crc32_update(crc, &f.to_le_bytes()); }
+            let freqs = prior.freqs();
+            for blk in 0..32usize {
+                let off = blk * 8;
+                let f = &freqs[off..off + 8];
+                let f8 = [f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7]];
+                let mut b16 = [0u8; 16];
+                pack_u16_le8_core(&f8, &mut b16);
+                raw[blk * 16..blk * 16 + 16].copy_from_slice(&b16);
+            }
+            crc = crc32_update(crc, &raw);
         }
         let ref_crc = self.reference.as_ref().map_or(0u32, Yuv420Frame::digest_crc32);
         !crc32_update(crc, &ref_crc.to_le_bytes())

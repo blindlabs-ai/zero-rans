@@ -1,5 +1,4 @@
-//! Multi-standard video codec profiles (`H.264/AVC`, `H.265/HEVC`, `VP9`, `AV1`, `Auto`,
-//! `Compact`) over 8-way interleaved `rANS` (`BRN1`) and split-stream `LZ77` (`BRL1`).
+//! Video codec profiles over `BRN1` rANS and `BRL1` split-LZ.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -19,7 +18,7 @@ use crate::wire::{
     Reader, Result, DEFAULT_MAX_DECODE_BYTES,
 };
 
-/// Framed multi-profile video stream magic (`BVF1`).
+/// `BVF1` stream magic.
 pub const MAGIC_VIDEO_FRAME: [u8; 4] = *b"BVF1";
 const MAX_FRAME_DIM: usize = 16_384;
 pub(crate) const VF_LOOP_FILTER: u8 = 0x01;
@@ -28,20 +27,20 @@ pub(crate) const VF_INTRA_REFRESH: u8 = 0x04;
 pub(crate) const VF_COMPACT_V2: u8 = 0x08;
 pub(crate) const VF_KNOCKOUT_RAW_MV: u8 = 0x10;
 
-/// Supported industry video codec profiles plus adaptive profile selection (`Auto`).
+/// Codec profile selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodecProfile {
-    /// ITU-T H.264 / AVC: DC/H/V/Plane intra, diamond ME, 4x4/8x8 DCT, 4-tap deblocking.
+    /// H.264/AVC profile.
     AvcH264 = 0,
-    /// ITU-T H.265 / HEVC: Quadtree 16->8->4 RDO split, Planar intra, 4x4 DST-VII, SAO.
+    /// H.265/HEVC profile.
     HevcH265 = 1,
-    /// WebM VP9: True-Motion (`L + T - TL`), boundary-adaptive ADST/DCT, flatness LF.
+    /// VP9 profile.
     Vp9 = 2,
-    /// AOMedia AV1: Paeth intra, CFL, IBC + IDTX screen mode, 8-dir CDEF.
+    /// AV1 profile.
     Av1 = 3,
-    /// Adaptive online profile selection (resolved per frame into `0..=3` on wire).
+    /// Auto profile selection.
     Auto = 4,
-    /// Compact V2 ultra-low-bitrate profile (`<= 0.050 bpp`): `8x8` DCT, half-pel `PMV_SKIP`.
+    /// Compact V2 profile.
     Compact = 5,
 }
 
@@ -54,36 +53,36 @@ impl CodecProfile {
         }
     }
 }
-/// Frame prediction type (`Key` intra-only I-frame or `Inter` motion-compensated P-frame).
+/// Frame prediction kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
-    /// Self-contained intra keyframe (`I-frame`).
+    /// Intra I-frame.
     Key = 0,
-    /// Inter-predicted delta frame (`P-frame`) referencing the previous reconstructed frame.
+    /// Inter P-frame.
     Inter = 1,
 }
-/// Integer-pel motion (or AV1 intra-block-copy) displacement vector.
+/// Integer-pel motion vector.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MotionVec {
-    /// Horizontal luma pixel offset (`-64..=63`).
+    /// Horizontal offset.
     pub dx: i8,
-    /// Vertical luma pixel offset (`-64..=63`).
+    /// Vertical offset.
     pub dy: i8,
 }
-/// Encoder configuration for single-frame or sequence `BVF1` coding.
+/// `BVF1` encoder configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoConfig {
-    /// Target codec architecture (`AvcH264`, `HevcH265`, `Vp9`, `Av1`, `Auto`, or `Compact`).
+    /// Codec profile.
     pub profile: CodecProfile,
-    /// Quantization step (`1..=64` standard, `1..=255` for `Compact`).
+    /// Quantization step.
     pub qstep: u8,
-    /// Lagrangian rate multiplier (`Q8` fixed-point) for mode/quadtree RDO.
+    /// Q8 RDO lambda.
     pub lambda_q8: u16,
-    /// Integer diamond search radius in luma pixels (`1..=32`).
+    /// Diamond search radius.
     pub search_range: u8,
-    /// Enable codec-specific in-loop restoration filter (`Deblock`, `SAO`, `VP9-LF`, `CDEF`).
+    /// Enable loop filter.
     pub loop_filter: bool,
-    /// Optional forced rolling intra-refresh macroblock column (`None` disables forced refresh).
+    /// Rolling intra-refresh column.
     pub intra_refresh_col: Option<u16>,
 }
 impl Default for VideoConfig {
@@ -95,40 +94,40 @@ impl Default for VideoConfig {
         }
     }
 }
-/// Structural telemetry measured on an input frame (used by `Auto` and `AdaptiveStreamEncoder`).
+/// Frame structural telemetry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameStructuralStats {
-    /// Mean absolute temporal luma difference against reference (`0..=255`, `255` if none).
+    /// Mean temporal SAD.
     pub temporal_sad_avg: u16,
-    /// Percentage (`0..=100`) of pixel pairs with exact zero gradient.
+    /// Zero-gradient percent.
     pub zero_grad_pct: u8,
-    /// Percentage (`0..=100`) of pixel pairs with sharp step edges (`|dx| + |dy| >= 32`).
+    /// Sharp-edge percent.
     pub sharp_step_pct: u8,
-    /// Mean `8x8` block spatial variance proxy (`0..=65535`).
+    /// Mean 8x8 variance.
     pub spatial_var_avg: u16,
 }
-/// Planar 8-bit 4:2:0 video frame (`Y` full resolution, `U`/`V` half width and half height).
+/// Planar 8-bit 4:2:0 frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Yuv420Frame {
-    /// Luma width in pixels (must be positive and even).
+    /// Luma width.
     pub width: usize,
-    /// Luma height in pixels (must be positive and even).
+    /// Luma height.
     pub height: usize,
-    /// Planar luma samples (`width * height` bytes).
+    /// Luma plane.
     pub y: Vec<u8>,
-    /// Planar Cb chroma samples (`(width / 2) * (height / 2)` bytes).
+    /// Cb plane.
     pub u: Vec<u8>,
-    /// Planar Cr chroma samples (`(width / 2) * (height / 2)` bytes).
+    /// Cr plane.
     pub v: Vec<u8>,
 }
 
 impl Yuv420Frame {
-    /// Allocate a mid-gray (`Y=128, U=128, V=128`) validated YUV420p frame.
+    /// Allocate mid-gray YUV420p frame.
     pub fn new_blank(width: usize, height: usize) -> Result<Self> {
         let (y_len, uv_len) = validate_yuv420_dims(width, height, DEFAULT_MAX_DECODE_BYTES)?;
         Ok(Self { width, height, y: vec![128; y_len], u: vec![128; uv_len], v: vec![128; uv_len] })
     }
-    /// Validate planar buffer lengths and even dimensions against `max_bytes`.
+    /// Validate dimensions and lengths.
     pub fn validate_with_limit(&self, max_bytes: usize) -> Result<()> {
         let (y_len, uv_len) = validate_yuv420_dims(self.width, self.height, max_bytes)?;
         if (self.y.len(), self.u.len(), self.v.len()) != (y_len, uv_len, uv_len) {
@@ -136,10 +135,10 @@ impl Yuv420Frame {
         }
         Ok(())
     }
-    /// Total planar byte count (`width * height * 3 / 2`).
+    /// Total planar bytes.
     #[inline] #[must_use]
     pub fn byte_len(&self) -> usize { self.y.len() + self.u.len() + self.v.len() }
-    /// Compute IEEE 802.3 CRC-32 across `width || height || Y || U || V` for reference lockstep.
+    /// IEEE CRC-32 frame digest.
     #[must_use]
     pub fn digest_crc32(&self) -> u32 {
         let mut crc = crc32_update(0xFFFF_FFFFu32, &(self.width as u32).to_le_bytes());
@@ -148,17 +147,14 @@ impl Yuv420Frame {
         crc = crc32_update(crc, &self.u);
         !crc32_update(crc, &self.v)
     }
-    /// Convert packed `RGB24` (`width * height * 3` bytes) into BT.601 `YUV420p`.
+    /// Convert RGB24 to BT.601 YUV420p.
     pub fn from_rgb24(width: usize, height: usize, rgb: &[u8]) -> Result<Self> {
         let (y_len, uv_len) = validate_yuv420_dims(width, height, DEFAULT_MAX_DECODE_BYTES)?;
         if rgb.len() != y_len.checked_mul(3).ok_or(Error::OutputTooLarge)? {
             return Err(Error::InvalidParameter);
         }
         let mut f = Self { width, height, y: vec![0; y_len], u: vec![128; uv_len], v: vec![128; uv_len] };
-        for i in 0..y_len {
-            let (r, g, b) = (i32::from(rgb[i * 3]), i32::from(rgb[i * 3 + 1]), i32::from(rgb[i * 3 + 2]));
-            f.y[i] = clip_u8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
-        }
+        for i in 0..y_len { f.y[i] = rgb_to_y_u8(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]); }
         let (cw, ch) = (width / 2, height / 2);
         for cy in 0..ch {
             for cx in 0..cw {
@@ -176,26 +172,22 @@ impl Yuv420Frame {
         }
         Ok(f)
     }
-    /// Convert BT.601 `YUV420p` into packed `RGB24` (`width * height * 3` bytes).
+    /// Convert YUV420p to RGB24.
     pub fn to_rgb24(&self) -> Result<Vec<u8>> {
         self.validate_with_limit(DEFAULT_MAX_DECODE_BYTES)?;
         let (cw, mut rgb) = (self.width / 2, vec![0u8; self.width * self.height * 3]);
         for py in 0..self.height {
             for px in 0..self.width {
                 let ci = (py / 2) * cw + (px / 2);
-                let (uv, vv) = (i32::from(self.u[ci]) - 128, i32::from(self.v[ci]) - 128);
                 let idx = py * self.width + px;
-                let (c, d) = ((i32::from(self.y[idx]) - 16) * 298, idx * 3);
-                (rgb[d], rgb[d + 1], rgb[d + 2]) = (
-                    clip_u8((c + 409 * vv + 128) >> 8),
-                    clip_u8((c - 100 * uv - 208 * vv + 128) >> 8),
-                    clip_u8((c + 516 * uv + 128) >> 8),
-                );
+                let (r, g, b) = yuv_to_rgb24(self.y[idx], self.u[ci], self.v[ci]);
+                let d = idx * 3;
+                (rgb[d], rgb[d + 1], rgb[d + 2]) = (r, g, b);
             }
         }
         Ok(rgb)
     }
-    /// Compute peak signal-to-noise ratio (PSNR in `dB`) across `Y + U + V` (`99.0` if identical).
+    /// PSNR in dB (`99.0` if identical).
     #[must_use]
     pub fn psnr_db(&self, other: &Self) -> f64 {
         if (self.width, self.height, self.y.len(), self.u.len(), self.v.len())
@@ -216,15 +208,22 @@ impl Yuv420Frame {
             }
         }
     }
-    /// Synthesize a natural smooth camera-pan + moving object YUV420p frame at time index `t`.
+    /// Synthetic natural-motion frame.
     pub fn synth_natural_motion(width: usize, height: usize, t: usize) -> Result<Self> {
         let mut f = Self::new_blank(width, height)?;
         let (pan_x, pan_y) = (t * 4, t * 2);
-        let (obj_x, obj_y) = ((width / 5 + t * 6) % width.max(1), (height / 4 + t * 4) % height.max(1));
+        let (wm, hm) = (width.max(1) as u64, height.max(1) as u64);
+        let (inv_w, inv_h) = ((1u64 << 32) / wm, (1u64 << 32) / hm);
+        let (obj_x, obj_y) = ((width / 5 + t * 6) % (wm as usize), (height / 4 + t * 4) % (hm as usize));
         for py in 0..height {
+            let (sy, ny) = (py + pan_y, ((py + pan_y) as u64) * 64);
+            let mut gy = ((u128::from(ny) * u128::from(inv_h)) >> 32) as u64;
+            if (gy + 1) * hm <= ny { gy += 1; }
             for px in 0..width {
-                let (sx, sy) = (px + pan_x, py + pan_y);
-                let grad = ((sx * 96) / width.max(1) + (sy * 64) / height.max(1)) & 127;
+                let (sx, nx) = (px + pan_x, ((px + pan_x) as u64) * 96);
+                let mut gx = ((u128::from(nx) * u128::from(inv_w)) >> 32) as u64;
+                if (gx + 1) * wm <= nx { gx += 1; }
+                let grad = ((gx + gy) as usize) & 127;
                 let tex = ((sx.wrapping_mul(17) ^ sy.wrapping_mul(31))
                     .wrapping_add((sx >> 2).wrapping_mul(13))
                     .wrapping_add((sy >> 2).wrapping_mul(7))) & 31;
@@ -242,7 +241,7 @@ impl Yuv420Frame {
         ));
         Ok(f)
     }
-    /// Synthesize a crisp desktop UI / terminal text / repeated glyph screen frame at time `t`.
+    /// Synthetic desktop UI frame.
     pub fn synth_screen_ui(width: usize, height: usize, t: usize) -> Result<Self> {
         let mut f = Self::new_blank(width, height)?;
         let scroll = (t * 4) % 16;
@@ -262,33 +261,89 @@ impl Yuv420Frame {
     }
 }
 
-/// Saturate a signed 32-bit sample into the 8-bit pixel domain `[0, 255]`.
+/// Saturate `i32` to `u8`.
 /// @domain v: -2147483648..=2147483647
 #[inline]
 pub const fn clip_u8(v: i32) -> u8 { if v < 0 { 0 } else if v > 255 { 255 } else { v as u8 } }
-/// Saturate a signed 32-bit value to `[-bound, bound]` (`bound >= 0`).
+/// @domain r: 0..=255, g: 0..=255, b: 0..=255
+#[inline]
+const fn rgb_to_y_u8(r: u8, g: u8, b: u8) -> u8 {
+    clip_u8(((66 * (r as i32) + 129 * (g as i32) + 25 * (b as i32) + 128) >> 8) + 16)
+}
+/// @domain y: 0..=255, u: 0..=255, v: 0..=255
+#[inline]
+const fn yuv_to_rgb24(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
+    let (c, uv, vv) = (((y as i32) - 16) * 298, (u as i32) - 128, (v as i32) - 128);
+    (clip_u8((c + 409 * vv + 128) >> 8),
+     clip_u8((c - 100 * uv - 208 * vv + 128) >> 8),
+     clip_u8((c + 516 * uv + 128) >> 8))
+}
+/// @domain diff: -1073741824..=1073741824, cnt: 1..=16777216
+#[inline]
+const fn sao_clipped_mean15(diff: i64, cnt: u32) -> i32 {
+    let neg = diff < 0;
+    let (abs_d, c) = (if neg { -diff } else { diff }, cnt as i64);
+    let mut q = 0i64;
+    if abs_d >= (q + 8) * c { q += 8; }
+    if abs_d >= (q + 4) * c { q += 4; }
+    if abs_d >= (q + 2) * c { q += 2; }
+    if abs_d >= (q + 1) * c { q += 1; }
+    if neg { -(q as i32) } else { q as i32 }
+}
+#[inline]
+fn h264_norm_8_core(tr: &[i32; 8], norm_q6: &[i32; 8], out: &mut [i32; 8]) {
+    for k in 0..8 { out[k] = (tr[k].wrapping_mul(norm_q6[k]).wrapping_add(128)) >> 8; }
+}
+#[inline]
+fn row4_res_core(src: &[u8; 4], pred: &[u8; 4], res: &mut [i16; 4]) {
+    for k in 0..4 { res[k] = (src[k] as i16).wrapping_sub(pred[k] as i16); }
+}
+#[inline]
+fn row4_rec_core(pred: &[u8; 4], dec: &[i16; 4], dst: &mut [u8; 4]) {
+    for k in 0..4 { dst[k] = clip_u8((pred[k] as i32).wrapping_add(dec[k] as i32)); }
+}
+#[inline]
+fn cfl_row2_core(luma_ac: &[i16; 2], params: &[i32; 2], out: &mut [u8; 2]) {
+    let (dc, alpha) = (params[0], params[1]);
+    for k in 0..2 {
+        let term = alpha.wrapping_mul(luma_ac[k] as i32).wrapping_add(4) >> 3;
+        out[k] = clip_u8(dc.wrapping_add(term));
+    }
+}
+#[inline]
+fn count_nz8_cost_core(q: &[i16; 8], out: &mut [u32; 1]) {
+    let mut bits = 0u32;
+    for k in 0..8 {
+        let v = q[k] as i32;
+        let mag = if v < 0 { -v } else { v };
+        let cap = if mag > 64 { 64u32 } else { mag as u32 };
+        bits = bits.wrapping_add(if v != 0 { 10u32.wrapping_add(cap >> 1) } else { 0 });
+    }
+    out[0] = bits;
+}
+/// Saturate `v` to `[-bound, bound]`.
 /// @domain v: -1048576..=1048576, bound: 0..=32767
 #[inline]
 pub const fn clip_sym_i32(v: i32, bound: i32) -> i32 {
     if v < -bound { -bound } else if v > bound { bound } else { v }
 }
-/// AV1 Paeth intra predictor (`p = L + T - TL`, selecting neighbor closest to `p`).
+/// AV1 Paeth predictor.
 /// @domain left: 0..=255, top: 0..=255, top_left: 0..=255
 #[inline]
 pub const fn paeth_predictor(left: u8, top: u8, top_left: u8) -> u8 { paeth_pred_u8(left, top, top_left) }
-/// VP9 True-Motion (`TM`) intra predictor (`clip_u8(L + T - TL)`).
+/// VP9 TM predictor.
 /// @domain left: 0..=255, top: 0..=255, top_left: 0..=255
 #[inline]
 pub const fn vp9_tm_predictor(left: u8, top: u8, top_left: u8) -> u8 {
     clip_u8((left as i32) + (top as i32) - (top_left as i32))
 }
-/// AV1 Chroma-from-Luma (`CFL`) sample reconstruction.
+/// AV1 CFL sample.
 /// @domain dc_uv: 0..=255, alpha_q3: -16..=16, luma_ac: -255..=255
 #[inline]
 pub const fn av1_cfl_sample(dc_uv: u8, alpha_q3: i32, luma_ac: i32) -> u8 {
     clip_u8((dc_uv as i32) + ((alpha_q3 * luma_ac + 4) >> 3))
 }
-/// HEVC Sample Adaptive Offset (`SAO`) 3-sample edge class index (`0..=4`).
+/// HEVC SAO edge class.
 /// @domain center: 0..=255, n0: 0..=255, n1: 0..=255
 #[inline]
 pub const fn sao_edge_class(center: u8, n0: u8, n1: u8) -> usize {
@@ -297,11 +352,11 @@ pub const fn sao_edge_class(center: u8, n0: u8, n1: u8) -> usize {
         + (if c > b { 1 } else if c < b { -1 } else { 0 });
     match s { -2 => 1, -1 => 2, 1 => 3, 2 => 4, _ => 0 }
 }
-/// Apply a signed HEVC SAO sample offset (`-31..=31`) to `center`.
+/// Apply HEVC SAO offset.
 /// @domain center: 0..=255, offset: -31..=31
 #[inline]
 pub const fn sao_apply_offset(center: u8, offset: i32) -> u8 { clip_u8((center as i32) + offset) }
-/// AV1 Constrained Directional Enhancement Filter (`CDEF`) nonlinear tap weight (`damping = 4`).
+/// AV1 CDEF constraint.
 /// @domain diff: -255..=255, threshold: 0..=63
 #[inline]
 pub const fn cdef_constrain(diff: i32, threshold: i32) -> i32 {
@@ -311,7 +366,7 @@ pub const fn cdef_constrain(diff: i32, threshold: i32) -> i32 {
     let mag = if rem <= 0 { 0 } else if abs_d < rem { abs_d } else { rem };
     if diff < 0 { -mag } else { mag }
 }
-/// Apply AV1 directional CDEF 3-tap step given constrained neighbor deltas `(d0, d1)` in `[-63, 63]`.
+/// AV1 CDEF 3-tap step.
 /// @domain center: 0..=255, d0: -63..=63, d1: -63..=63
 #[inline]
 pub const fn cdef_dir_step(center: u8, d0: i32, d1: i32) -> u8 {
@@ -329,13 +384,13 @@ const fn lf_delta(p1: u8, p0: u8, q0: u8, q1: u8, mpq: i32, mf: i32, w: i32, co:
         clip_sym_i32((w * (q0i - p0i) + clip_sym_i32(p1i - q1i, co) + 4) >> 3, cl)
     } else { 0 }
 }
-/// H.264 4-tap boundary-strength deblocking delta across `(p1, p0 | q0, q1)`.
+/// H.264 deblocking delta.
 /// @domain p1: 0..=255, p0: 0..=255, q0: 0..=255, q1: 0..=255, alpha: 0..=64, beta: 0..=32, tc: 0..=16
 #[inline]
 pub const fn avc_deblock_delta(p1: u8, p0: u8, q0: u8, q1: u8, alpha: i32, beta: i32, tc: i32) -> i32 {
     lf_delta(p1, p0, q0, q1, alpha - 1, beta - 1, 4, 255, tc)
 }
-/// VP9 flatness-adaptive 4-tap loop filter delta across `(p1, p0 | q0, q1)`.
+/// VP9 loop filter delta.
 /// @domain p1: 0..=255, p0: 0..=255, q0: 0..=255, q1: 0..=255, limit: 0..=64
 #[inline]
 pub const fn vp9_loop_delta(p1: u8, p0: u8, q0: u8, q1: u8, limit: i32) -> i32 {
@@ -415,7 +470,7 @@ pub(crate) fn finish_bvf1_frame(
     Ok(wire)
 }
 
-/// Measure spatial edge sharpness, zero-gradient UI flatness, variance, and temporal SAD.
+/// Measure frame spatial/temporal stats.
 #[must_use]
 pub fn analyze_frame_structure(frame: &Yuv420Frame, reference: Option<&Yuv420Frame>) -> FrameStructuralStats {
     let (w, h) = (frame.width, frame.height);
@@ -466,7 +521,7 @@ pub fn analyze_frame_structure(frame: &Yuv420Frame, reference: Option<&Yuv420Fra
     }
 }
 
-/// Resolve `CodecProfile::Auto` into the optimal concrete wire profile (`AvcH264..=Av1`).
+/// Resolve `Auto` to concrete profile.
 #[must_use]
 pub fn select_auto_profile(stats: FrameStructuralStats) -> CodecProfile {
     if stats.zero_grad_pct >= 35 && stats.sharp_step_pct >= 8 { CodecProfile::Av1 }
@@ -538,7 +593,6 @@ pub(crate) fn blit_quad8(dst16: &mut [[u8; 16]; 16], qx: usize, qy: usize, blk: 
     for r in 0..8usize { dst16[qy * 8 + r][qx * 8..qx * 8 + 8].copy_from_slice(&blk[r]); }
 }
 
-/// Unified `N x N` block distortion (`SQUARED = true` -> SSE, `false` -> SAD).
 #[inline]
 pub(crate) fn block_dist<const N: usize, const SQUARED: bool>(
     src: &[u8], stride: usize, bx: usize, by: usize, cand: &[[u8; N]; N],
@@ -664,8 +718,12 @@ fn transform_roundtrip_4x4(
         quantize_block(&forward_dst7_4x4(res), qstep * 4)
     } else {
         let (tr, mut norm) = (forward_dct_4x4(res), [0i32; 16]);
-        for (dst, (&t, &n)) in norm.iter_mut().zip(tr.iter().zip(&H264_NORM_Q6)) {
-            *dst = (t * n + 128) >> 8;
+        for off in [0usize, 8] {
+            let (mut t8, mut n8, mut o8) = ([0i32; 8], [0i32; 8], [0i32; 8]);
+            t8.copy_from_slice(&tr[off..off + 8]);
+            n8.copy_from_slice(&H264_NORM_Q6[off..off + 8]);
+            h264_norm_8_core(&t8, &n8, &mut o8);
+            norm[off..off + 8].copy_from_slice(&o8);
         }
         quantize_block(&norm, qstep)
     };
@@ -828,9 +886,10 @@ fn for_sao_eo(
 fn derive_hevc_sao(orig: &[u8], rec: &[u8], stride: usize, width: usize, height: usize) -> HevcSaoParams {
     let mut best = HevcSaoParams::default();
     let mut best_sse = plane_sse_roi(orig, width, rec, stride, width, height);
+    let (mut trial, mut scratch) = (vec![0u8; rec.len()], vec![0u8; rec.len()]);
     let mut try_cand = |cand: HevcSaoParams| {
-        let mut trial = rec.to_vec();
-        apply_hevc_sao(&mut trial, stride, width, height, cand);
+        trial.copy_from_slice(rec);
+        apply_hevc_sao_with_scratch(&mut trial, &mut scratch, stride, width, height, cand);
         let sse = plane_sse_roi(orig, width, &trial, stride, width, height);
         if sse < best_sse { (best_sse, best) = (sse, cand); }
     };
@@ -844,16 +903,14 @@ fn derive_hevc_sao(orig: &[u8], rec: &[u8], stride: usize, width: usize, height:
     }
     let (mut best_s, mut best_e) = (0usize, 0i64);
     for s in 0..=28usize {
-        let e: i64 = (0..4).map(|k| {
-            bdiff[s + k] * i64::from(clip_sym_i32((bdiff[s + k] / i64::from(bcnt[s + k].max(1))) as i32, 15))
-        }).sum();
+        let e: i64 = (0..4)
+            .map(|k| bdiff[s + k] * i64::from(sao_clipped_mean15(bdiff[s + k], bcnt[s + k].max(1)))).sum();
         if e > best_e { (best_e, best_s) = (e, s); }
     }
     if best_e > 0 {
         let mut offsets = [0i8; 4];
         for (k, slot) in offsets.iter_mut().enumerate() {
-            let cnt = i64::from(bcnt[best_s + k].max(1));
-            *slot = clip_sym_i32((bdiff[best_s + k] / cnt) as i32, 15) as i8;
+            *slot = sao_clipped_mean15(bdiff[best_s + k], bcnt[best_s + k].max(1)) as i8;
         }
         try_cand(HevcSaoParams { mode: 1, band_start: best_s as u8, offsets });
     }
@@ -868,14 +925,16 @@ fn derive_hevc_sao(orig: &[u8], rec: &[u8], stride: usize, width: usize, height:
             });
             let mut offsets = [0i8; 4];
             for (k, slot) in offsets.iter_mut().enumerate() {
-                *slot = clip_sym_i32((cdiff[k] / i64::from(ccnt[k].max(1))) as i32, 15) as i8;
+                *slot = sao_clipped_mean15(cdiff[k], ccnt[k].max(1)) as i8;
             }
             try_cand(HevcSaoParams { mode, band_start: 0, offsets });
         }
     }
     best
 }
-fn apply_hevc_sao(plane: &mut [u8], stride: usize, width: usize, height: usize, params: HevcSaoParams) {
+fn apply_hevc_sao_with_scratch(
+    plane: &mut [u8], src: &mut [u8], stride: usize, width: usize, height: usize, params: HevcSaoParams,
+) {
     match params.mode {
         1 => {
             let start = usize::from(params.band_start);
@@ -890,13 +949,17 @@ fn apply_hevc_sao(plane: &mut [u8], stride: usize, width: usize, height: usize, 
         }
         2..=5 if width >= 3 && height >= 3 => {
             let (dx, dy) = [(1isize, 0isize), (0, 1), (1, 1), (1, -1)][usize::from(params.mode - 2)];
-            let src = plane.to_vec();
-            for_sao_eo(&src, stride, width, height, dx, dy, |x, y, c, ci| {
+            src.copy_from_slice(plane);
+            for_sao_eo(src, stride, width, height, dx, dy, |x, y, c, ci| {
                 if ci < 4 { plane[y * stride + x] = sao_apply_offset(c, i32::from(params.offsets[ci])); }
             });
         }
         _ => {}
     }
+}
+fn apply_hevc_sao(plane: &mut [u8], stride: usize, width: usize, height: usize, params: HevcSaoParams) {
+    let mut src = if (2..=5).contains(&params.mode) { vec![0u8; plane.len()] } else { Vec::new() };
+    apply_hevc_sao_with_scratch(plane, &mut src, stride, width, height, params);
 }
 
 const CDEF_DIRS: [(isize, isize); 8] = [
@@ -922,14 +985,17 @@ fn estimate_cdef_dir_8x8(plane: &[u8], stride: usize, bx: usize, by: usize) -> u
     }
     best_dir
 }
-fn apply_av1_cdef(plane: &mut [u8], stride: usize, width: usize, height: usize, strength_byte: u8) {
+fn apply_av1_cdef_with_scratch(
+    plane: &mut [u8], src: &mut [u8], stride: usize, width: usize, height: usize, strength_byte: u8,
+) {
     let threshold = i32::from(strength_byte & 0x3F);
     if threshold == 0 { return; }
-    let (src, wi, hi) = (plane.to_vec(), width as isize, height as isize);
+    src.copy_from_slice(plane);
+    let (wi, hi) = (width as isize, height as isize);
     for by in (0..height).step_by(8) {
         for bx in (0..width).step_by(8) {
             let dir = if bx + 8 <= width && by + 8 <= height {
-                estimate_cdef_dir_8x8(&src, stride, bx, by)
+                estimate_cdef_dir_8x8(src, stride, bx, by)
             } else { 2 };
             let (dx, dy) = CDEF_DIRS[dir];
             for y in by..(by + 8).min(height) {
@@ -952,14 +1018,20 @@ fn apply_av1_cdef(plane: &mut [u8], stride: usize, width: usize, height: usize, 
         }
     }
 }
+fn apply_av1_cdef(plane: &mut [u8], stride: usize, width: usize, height: usize, strength_byte: u8) {
+    if (strength_byte & 0x3F) == 0 { return; }
+    let mut src = vec![0u8; plane.len()];
+    apply_av1_cdef_with_scratch(plane, &mut src, stride, width, height, strength_byte);
+}
 fn derive_av1_cdef_byte(
     orig: &[u8], rec: &[u8], stride: usize, width: usize, height: usize, qstep: u8,
 ) -> u8 {
     let (mut best_byte, mut best_sse) = (0u8, plane_sse_roi(orig, width, rec, stride, width, height));
     let t_base = ((qstep >> 1) + 2).min(24);
+    let (mut trial, mut scratch) = (vec![0u8; rec.len()], vec![0u8; rec.len()]);
     for cand in [t_base | (1u8 << 6), (t_base >> 1).max(1) | (2u8 << 6)] {
-        let mut trial = rec.to_vec();
-        apply_av1_cdef(&mut trial, stride, width, height, cand);
+        trial.copy_from_slice(rec);
+        apply_av1_cdef_with_scratch(&mut trial, &mut scratch, stride, width, height, cand);
         let sse = plane_sse_roi(orig, width, &trial, stride, width, height);
         if sse < best_sse { (best_sse, best_byte) = (sse, cand); }
     }
@@ -1035,9 +1107,10 @@ fn compute_subsampled_luma_ac(rec_y: &[u8], stride: usize, bx: usize, by: usize)
     for row in &mut sub { for slot in row { *slot -= mean; } }
     sub
 }
+/// @domain alpha_u: -16..=15, alpha_v: -16..=15
 #[inline]
-const fn pack_cfl_pair(alpha_u: i8, alpha_v: i8) -> u8 {
-    (((alpha_u as i32 + 16) & 0x1F) as u8) | ((((alpha_v as i32 >> 2) + 4) & 0x07) as u8) << 5
+const fn pack_cfl_pair(alpha_u: i32, alpha_v: i32) -> u8 {
+    (((alpha_u + 16) & 0x1F) as u8) | ((((alpha_v >> 2) + 4) & 0x07) as u8) << 5
 }
 #[inline]
 const fn unpack_cfl_pair(byte: u8) -> (i32, i32) {
@@ -1046,112 +1119,127 @@ const fn unpack_cfl_pair(byte: u8) -> (i32, i32) {
 #[inline]
 fn count_nonzero_cost<const N: usize>(q: &[i16; N]) -> u64 {
     let mut bits = 4u64;
-    for &v in q { if v != 0 { bits += 10 + (u64::from(v.unsigned_abs().min(64)) >> 1); } }
+    let mut off = 0usize;
+    while off + 8 <= N {
+        let (mut blk, mut acc) = ([0i16; 8], [0u32; 1]);
+        blk.copy_from_slice(&q[off..off + 8]);
+        count_nz8_cost_core(&blk, &mut acc);
+        bits += u64::from(acc[0]);
+        off += 8;
+    }
     bits
 }
 
-/// Encode a single [`Yuv420Frame`] into a `BVF1` packet (standalone API without external priors).
+/// Encode one frame into `BVF1`.
 pub fn encode_video_frame(
     frame: &Yuv420Frame, reference: Option<&Yuv420Frame>, kind: FrameKind, cfg: VideoConfig,
 ) -> Result<(Vec<u8>, Yuv420Frame)> {
-    let (wire, rec, _) = encode_video_frame_internal(frame, reference, kind, cfg, None)?;
-    Ok((wire, rec))
+    let (w, rec, _) = encode_video_frame_internal(frame, reference, kind, cfg, None)?;
+    Ok((w, rec))
 }
-/// Decode a single `BVF1` packet into a reconstructed [`Yuv420Frame`].
+/// Decode a `BVF1` frame.
 pub fn decode_video_frame(packet: &[u8], reference: Option<&Yuv420Frame>) -> Result<Yuv420Frame> {
     decode_video_frame_with_limit(packet, reference, DEFAULT_MAX_DECODE_BYTES)
 }
-/// Decode a `BVF1` packet enforcing a caller-specified maximum output byte ceiling.
+/// Decode a `BVF1` frame with output byte cap.
 pub fn decode_video_frame_with_limit(
     packet: &[u8], reference: Option<&Yuv420Frame>, max_bytes: usize,
 ) -> Result<Yuv420Frame> {
     Ok(decode_video_frame_internal(packet, reference, max_bytes, false, None)?.0)
 }
-
 pub(crate) fn encode_video_frame_internal(
-    frame: &Yuv420Frame, reference: Option<&Yuv420Frame>, kind: FrameKind,
+    frame: &Yuv420Frame, rf: Option<&Yuv420Frame>, kind: FrameKind,
     cfg: VideoConfig, priors: Option<FramePriors<'_>>,
 ) -> Result<(Vec<u8>, Yuv420Frame, FrameSymbolObs)> {
-    if cfg.profile == CodecProfile::Compact {
-        return crate::compact_v2::encode_compact_frame_internal(
-            frame, reference, kind, cfg, priors, false,
-        );
+    use CodecProfile as Cp;
+    if cfg.profile == Cp::Compact {
+        return crate::compact_v2::encode_compact_frame_internal(frame, rf, kind, cfg, priors, false);
     }
-    let ref_crc = validate_encode_inputs(frame, reference, kind)?;
-    let profile = if cfg.profile == CodecProfile::Auto {
-        select_auto_profile(analyze_frame_structure(frame, reference))
+    let ref_crc = validate_encode_inputs(frame, rf, kind)?;
+    let profile = if cfg.profile == Cp::Auto {
+        select_auto_profile(analyze_frame_structure(frame, rf))
     } else { cfg.profile };
-    let (qstep_u8, lambda_q8) = (cfg.qstep.max(1).min(64), u64::from(cfg.lambda_q8.max(16)));
+    let (qs, lambda_q8) = (cfg.qstep.max(1).min(64), u64::from(cfg.lambda_q8.max(16)));
     let src = PaddedCanvas::from_frame(frame);
-    let ref_canvas = (kind == FrameKind::Inter).then(|| reference.map(PaddedCanvas::from_frame)).flatten();
+    let rc = (kind == FrameKind::Inter).then(|| rf.map(PaddedCanvas::from_frame)).flatten();
     let mut rec = PaddedCanvas::new_blank(frame.width, frame.height);
-    let (mb_cols, mb_rows) = (src.pw / 16, src.ph / 16);
-    let (mut modes, mut side, mut blocks4, mut blocks8) = (
-        Vec::with_capacity(mb_rows * mb_cols), Vec::with_capacity(mb_rows * mb_cols * 2),
-        Vec::with_capacity(mb_rows * mb_cols * 8), Vec::with_capacity(mb_rows * mb_cols * 4),
+    let (mc, mr) = (src.pw / 16, src.ph / 16);
+    let (mut modes, mut side, mut b4, mut b8) = (
+        Vec::with_capacity(mr * mc), Vec::with_capacity(mr * mc * 2),
+        Vec::with_capacity(mr * mc * 8), Vec::with_capacity(mr * mc * 4),
     );
-    for mby in 0..mb_rows {
-        for mbx in 0..mb_cols {
-            let mb_ctx = MbEncodeCtx {
-                profile, src: &src, ref_canvas: ref_canvas.as_ref(),
-                bx: mbx * 16, by: mby * 16, qstep: i32::from(qstep_u8), lambda_q8,
+    for mby in 0..mr {
+        for mbx in 0..mc {
+            let ctx = MbEncodeCtx {
+                profile, src: &src, ref_canvas: rc.as_ref(),
+                bx: mbx * 16, by: mby * 16, qstep: i32::from(qs), lambda_q8,
                 search_range: cfg.search_range,
                 force_intra: kind == FrameKind::Key
-                    || cfg.intra_refresh_col.is_some_and(|col| usize::from(col) == mbx),
+                    || cfg.intra_refresh_col.is_some_and(|c| c as usize == mbx),
             };
-            let chosen = encode_luma_macroblock(&mb_ctx, &mut rec);
-            modes.push(chosen.mode);
-            side.extend_from_slice(&chosen.side_bytes);
-            blocks4.extend_from_slice(&chosen.q4);
-            blocks8.extend_from_slice(&chosen.q8);
-            encode_chroma_macroblock(&mb_ctx, chosen.mode, chosen.mv, &mut rec, &mut side, &mut blocks4);
+            let ch = encode_luma_macroblock(&ctx, &mut rec);
+            modes.push(ch.mode);
+            side.extend_from_slice(&ch.side[..ch.side_len as usize]);
+            b4.extend_from_slice(&ch.q4[..ch.q4_len as usize]);
+            b8.extend_from_slice(&ch.q8[..ch.q8_len as usize]);
+            encode_chroma_macroblock(&ctx, ch.mode, ch.mv, &mut rec, &mut side, &mut b4);
         }
     }
-
-    let mut filter_hdr = Vec::new();
+    let mut fhdr = Vec::new();
     if cfg.loop_filter {
-        let sao = (profile == CodecProfile::HevcH265)
+        let sao = (profile == Cp::HevcH265)
             .then(|| derive_hevc_sao(&frame.y, &rec.y, rec.pw, frame.width, frame.height));
-        let is_av1 = matches!(profile, CodecProfile::Av1 | CodecProfile::Auto | CodecProfile::Compact);
+        let is_av1 = matches!(profile, Cp::Av1 | Cp::Auto | Cp::Compact);
         let cdef = if is_av1 {
-            derive_av1_cdef_byte(&frame.y, &rec.y, rec.pw, frame.width, frame.height, qstep_u8)
+            derive_av1_cdef_byte(&frame.y, &rec.y, rec.pw, frame.width, frame.height, qs)
         } else { 0 };
-        apply_loop_filter(profile, &mut rec.y, rec.pw, frame.width, frame.height, qstep_u8, sao, cdef);
-        if let Some(p) = sao { filter_hdr.extend_from_slice(&p.to_bytes()); }
-        else if is_av1 { filter_hdr.push(cdef); }
+        apply_loop_filter(profile, &mut rec.y, rec.pw, frame.width, frame.height, qs, sao, cdef);
+        if let Some(p) = sao { fhdr.extend_from_slice(&p.to_bytes()); }
+        else if is_av1 { fhdr.push(cdef); }
     }
-    let rec_frame = rec.to_frame(frame.width, frame.height);
-    let mode_enc = encode_with_optional_prior(&modes, priors.map(|p| p.mode))?;
-    let (side_enc, use_lz_side) = encode_side_stream(&side, priors.map(|p| p.side), false)?;
-    let res_cfg = ResidualConfig { scale: ScaleBits::Bits12, order1_cbp: true };
-    let (res4_enc, res4_obs) = encode_residual_blocks_with_priors(
-        &blocks4, &ZIGZAG_4X4, &MAGIC_RESIDUAL_4X4, res_cfg, priors.map(|p| p.res),
+    let rec_f = rec.to_frame(frame.width, frame.height);
+    let m_enc = encode_with_optional_prior(&modes, priors.map(|p| p.mode))?;
+    let (s_enc, lz_s) = encode_side_stream(&side, priors.map(|p| p.side), false)?;
+    let rcfg = ResidualConfig { scale: ScaleBits::Bits12, order1_cbp: true };
+    let (r4_enc, r4_obs) = encode_residual_blocks_with_priors(
+        &b4, &ZIGZAG_4X4, &MAGIC_RESIDUAL_4X4, rcfg, priors.map(|p| p.res),
     )?;
-    let (res8_enc, res8_obs) = encode_residual_blocks_with_priors(
-        &blocks8, &ZIGZAG_8X8, &MAGIC_RESIDUAL_8X8, res_cfg, priors.map(|p| p.res),
+    let (r8_enc, r8_obs) = encode_residual_blocks_with_priors(
+        &b8, &ZIGZAG_8X8, &MAGIC_RESIDUAL_8X8, rcfg, priors.map(|p| p.res),
     )?;
-    let cap = filter_hdr.len() + mode_enc.len() + side_enc.len() + res4_enc.len() + res8_enc.len() + 32;
+    let cap = fhdr.len() + m_enc.len() + s_enc.len() + r4_enc.len() + r8_enc.len() + 32;
     let mut body = Vec::with_capacity(cap);
-    body.extend_from_slice(&filter_hdr);
-    for sub in [&mode_enc, &side_enc, &res4_enc, &res8_enc] { write_substream(&mut body, sub)?; }
-    let profile_kind = ((profile as u8) & 0x07) | ((kind as u8) << 4);
-    let mut flags = (u8::from(cfg.loop_filter) * VF_LOOP_FILTER) | (u8::from(use_lz_side) * VF_LZ_SIDE);
-    let refresh_col_u8 = match cfg.intra_refresh_col {
-        Some(col) if col <= 255 => { flags |= VF_INTRA_REFRESH; col as u8 }
+    body.extend_from_slice(&fhdr);
+    for sub in [&m_enc, &s_enc, &r4_enc, &r8_enc] { write_substream(&mut body, sub)?; }
+    let pk = ((profile as u8) & 0x07) | ((kind as u8) << 4);
+    let mut fl = (u8::from(cfg.loop_filter) * VF_LOOP_FILTER) | (u8::from(lz_s) * VF_LZ_SIDE);
+    let rcol = match cfg.intra_refresh_col {
+        Some(c) if c <= 255 => { fl |= VF_INTRA_REFRESH; c as u8 }
         _ => 0,
     };
-    let wire = finish_bvf1_frame(profile_kind, flags, qstep_u8, refresh_col_u8, ref_crc, &rec_frame, body)?;
-    Ok((wire, rec_frame, FrameSymbolObs { modes, side, res4: res4_obs, res8: res8_obs }))
+    let wire = finish_bvf1_frame(pk, fl, qs, rcol, ref_crc, &rec_f, body)?;
+    Ok((wire, rec_f, FrameSymbolObs { modes, side, res4: r4_obs, res8: r8_obs }))
 }
+#[repr(C, align(64))]
 struct MbCandidate {
-    mode: u8, mv: MotionVec, side_bytes: Vec<u8>,
-    q4: Vec<[i16; 16]>, q8: Vec<[i16; 64]>, rec_patch: [[u8; 16]; 16], cost: u64,
+    mode: u8, mv: MotionVec, side: [u8; 3], side_len: u8,
+    q4: [[i16; 16]; 16], q4_len: u8, q8: [[i16; 64]; 4], q8_len: u8,
+    rec_patch: [[u8; 16]; 16], cost: u64,
 }
 impl MbCandidate {
-    fn new(
-        mode: u8, mv: MotionVec, side_bytes: Vec<u8>,
-        q4: Vec<[i16; 16]>, q8: Vec<[i16; 64]>, rec_patch: [[u8; 16]; 16], cost: u64,
-    ) -> Self { Self { mode, mv, side_bytes, q4, q8, rec_patch, cost } }
+    fn from_slices(
+        mode: u8, mv: MotionVec, s: &[u8], b4: &[[i16; 16]], b8: &[[i16; 64]],
+        rec_patch: [[u8; 16]; 16], cost: u64,
+    ) -> Self {
+        let (mut side, mut q4, mut q8) = ([0u8; 3], [[0i16; 16]; 16], [[0i16; 64]; 4]);
+        side[..s.len()].copy_from_slice(s);
+        q4[..b4.len()].copy_from_slice(b4);
+        q8[..b8.len()].copy_from_slice(b8);
+        Self {
+            mode, mv, side, side_len: s.len() as u8, q4, q4_len: b4.len() as u8,
+            q8, q8_len: b8.len() as u8, rec_patch, cost,
+        }
+    }
 }
 struct MbEncodeCtx<'a> {
     profile: CodecProfile, src: &'a PaddedCanvas, ref_canvas: Option<&'a PaddedCanvas>,
@@ -1162,8 +1250,8 @@ fn consider_mb(best: &mut Option<MbCandidate>, cand: MbCandidate) {
     if best.as_ref().map_or(true, |b| cand.cost < b.cost) { *best = Some(cand); }
 }
 #[inline]
-fn encode_mv_pair(mv: MotionVec) -> Vec<u8> {
-    vec![(mv.dx as i16 + 128) as u8, (mv.dy as i16 + 128) as u8]
+const fn encode_mv_pair(mv: MotionVec) -> [u8; 2] {
+    [(mv.dx as i16 + 128) as u8, (mv.dy as i16 + 128) as u8]
 }
 fn encode_tiled<const P: usize, const B: usize, const N: usize, const G: usize, F>(
     src: &[u8], stride: usize, bx: usize, by: usize, pred: &[[u8; P]; P], mut tx_fn: F,
@@ -1217,10 +1305,10 @@ fn encode_luma_macroblock(ctx: &MbEncodeCtx<'_>, rec: &mut PaddedCanvas) -> MbCa
         (ctx.profile, ctx.src, ctx.bx, ctx.by, ctx.qstep, ctx.lambda_q8);
     let mut best: Option<MbCandidate> = None;
     let rd = |sse: u64, bits: u64| -> u64 { sse + ((lambda_q8 * bits) >> 8) };
-    let push = |best: &mut Option<MbCandidate>, m: u8, mv: MotionVec, side: Vec<u8>, q4: Vec<[i16; 16]>,
-                q8: Vec<[i16; 64]>, rp: [[u8; 16]; 16], bits: u64, extra_sse: u64| {
+    let push = |best: &mut Option<MbCandidate>, m: u8, mv: MotionVec, s: &[u8], b4: &[[i16; 16]],
+                b8: &[[i16; 64]], rp: [[u8; 16]; 16], bits: u64, extra_sse: u64| {
         let sse = block_dist::<16, true>(&src.y, src.pw, bx, by, &rp) + extra_sse;
-        consider_mb(best, MbCandidate::new(m, mv, side, q4, q8, rp, rd(sse, bits)));
+        consider_mb(best, MbCandidate::from_slices(m, mv, s, b4, b8, rp, rd(sse, bits)));
     };
     if !ctx.force_intra {
         if let Some(ref_c) = ctx.ref_canvas {
@@ -1233,16 +1321,14 @@ fn encode_luma_macroblock(ctx: &MbEncodeCtx<'_>, rec: &mut PaddedCanvas) -> MbCa
                 let pv = read_patch::<8>(&ref_c.v, src.cw, cbx, cby);
                 let csse = block_dist::<8, true>(&src.u, src.cw, cbx, cby, &pu)
                     + block_dist::<8, true>(&src.v, src.cw, cbx, cby, &pv);
-                push(&mut best, MB_INTER_SKIP, mv, Vec::new(), Vec::new(), Vec::new(), pred16, 2, csse);
+                push(&mut best, MB_INTER_SKIP, mv, &[], &[], &[], pred16, 2, csse);
             }
-            let (q8, rec8, bits8) = encode_tiled::<16, 8, 64, 4, _>(&src.y, src.pw, bx, by, &pred16, |_, _, r| {
-                transform_roundtrip_8x8(r, qstep)
-            });
-            let mv_bits = 16 + u64::from((mv.dx.unsigned_abs() + mv.dy.unsigned_abs()) * 2);
-            push(
-                &mut best, MB_INTER_8X8, mv, encode_mv_pair(mv), Vec::new(), q8.to_vec(), rec8,
-                mv_bits + bits8, 0,
+            let (q8, rec8, bits8) = encode_tiled::<16, 8, 64, 4, _>(
+                &src.y, src.pw, bx, by, &pred16, |_, _, r| transform_roundtrip_8x8(r, qstep),
             );
+            let mv_bits = 16 + u64::from((mv.dx.unsigned_abs() + mv.dy.unsigned_abs()) * 2);
+            let mv_p = encode_mv_pair(mv);
+            push(&mut best, MB_INTER_8X8, mv, &mv_p, &[], &q8, rec8, mv_bits + bits8, 0);
             if matches!(profile, CodecProfile::HevcH265 | CodecProfile::Vp9) {
                 consider_mb(&mut best, eval_quadtree_inter_mix(ctx, &pred16, mv));
             } else {
@@ -1251,11 +1337,7 @@ fn encode_luma_macroblock(ctx: &MbEncodeCtx<'_>, rec: &mut PaddedCanvas) -> MbCa
                     encode_tiled::<16, 4, 16, 16, _>(&src.y, src.pw, bx, by, &pred16, |sx, sy, r| {
                         transform_roundtrip_4x4(spec4, &rec.y, src.pw, sx, sy, r)
                     });
-                let mv_p = encode_mv_pair(mv);
-                push(
-                    &mut best, MB_INTER_4X4, mv, mv_p, q4.to_vec(), Vec::new(), rec4,
-                    mv_bits + bits4 + 6, 0,
-                );
+                push(&mut best, MB_INTER_4X4, mv, &mv_p, &q4, &[], rec4, mv_bits + bits4 + 6, 0);
             }
         }
     }
@@ -1270,15 +1352,12 @@ fn encode_luma_macroblock(ctx: &MbEncodeCtx<'_>, rec: &mut PaddedCanvas) -> MbCa
         transform_roundtrip_8x8(r, qstep)
     });
     let z = MotionVec::default();
-    push(
-        &mut best, MB_INTRA_8X8_BASE + best_sub, z, Vec::new(), Vec::new(), iq8.to_vec(), irec8,
-        8 + ibits8, 0,
-    );
+    push(&mut best, MB_INTRA_8X8_BASE + best_sub, z, &[], &[], &iq8, irec8, 8 + ibits8, 0);
     for (is_idtx, base_mode) in [(false, MB_INTRA_4X4_BASE), (true, MB_AV1_INTRA_IDTX_BASE)] {
         if is_idtx && profile != CodecProfile::Av1 { continue; }
         let spec = Tx4Spec { profile, is_intra: true, is_screen_idtx: is_idtx, submode: best_sub, qstep };
         let (q4, rec4, bits4) = eval_causal_intra_4x4(spec, &src.y, &mut rec.y, src.pw, bx, by);
-        push(&mut best, base_mode + best_sub, z, Vec::new(), q4.to_vec(), Vec::new(), rec4, 10 + bits4, 0);
+        push(&mut best, base_mode + best_sub, z, &[], &q4, &[], rec4, 10 + bits4, 0);
     }
     if profile == CodecProfile::Av1 {
         if let Some((ibc_mv, _)) = search_av1_ibc_16x16(&src.y, &rec.y, src.pw, bx, by) {
@@ -1289,12 +1368,11 @@ fn encode_luma_macroblock(ctx: &MbEncodeCtx<'_>, rec: &mut PaddedCanvas) -> MbCa
                     transform_roundtrip_4x4(spec, &rec.y, src.pw, sx, sy, r)
                 });
             let mv_p = encode_mv_pair(ibc_mv);
-            push(&mut best, MB_AV1_IBC_IDTX, ibc_mv, mv_p, q4.to_vec(), Vec::new(), rec4, 18 + bits4, 0);
+            push(&mut best, MB_AV1_IBC_IDTX, ibc_mv, &mv_p, &q4, &[], rec4, 18 + bits4, 0);
         }
     }
-    let winner = best.unwrap_or_else(|| MbCandidate::new(
-        MB_INTRA_8X8_BASE, MotionVec::default(), Vec::new(), Vec::new(),
-        vec![[0; 64]; 4], [[128; 16]; 16], 0,
+    let winner = best.unwrap_or_else(|| MbCandidate::from_slices(
+        MB_INTRA_8X8_BASE, z, &[], &[], &[[0; 64]; 4], [[128; 16]; 16], 0,
     ));
     write_patch::<16>(&mut rec.y, rec.pw, bx, by, &winner.rec_patch);
     winner
@@ -1310,18 +1388,22 @@ fn eval_causal_intra_4x4(
             let pred = predict_intra_block::<4>(spec.profile, spec.submode, rec_y, stride, sbx, sby);
             let mut res = [0i16; 16];
             for r in 0..4usize {
-                for c in 0..4usize {
-                    res[r * 4 + c] = i16::from(src_y[(sby + r) * stride + sbx + c]) - i16::from(pred[r][c]);
-                }
+                let off = (sby + r) * stride + sbx;
+                let (mut sr, mut rr) = ([0u8; 4], [0i16; 4]);
+                sr.copy_from_slice(&src_y[off..off + 4]);
+                row4_res_core(&sr, &pred[r], &mut rr);
+                res[r * 4..r * 4 + 4].copy_from_slice(&rr);
             }
             let (q_blk, d_blk) = transform_roundtrip_4x4(spec, rec_y, stride, sbx, sby, &res);
             bits += count_nonzero_cost(&q_blk);
             q4[ty * 4 + tx] = q_blk;
             for r in 0..4usize {
-                for c in 0..4usize {
-                    let v = clip_u8(i32::from(pred[r][c]) + i32::from(d_blk[r * 4 + c]));
-                    (rec_y[(sby + r) * stride + sbx + c], out_patch[ty * 4 + r][tx * 4 + c]) = (v, v);
-                }
+                let (mut dr, mut out4) = ([0i16; 4], [0u8; 4]);
+                dr.copy_from_slice(&d_blk[r * 4..r * 4 + 4]);
+                row4_rec_core(&pred[r], &dr, &mut out4);
+                let off = (sby + r) * stride + sbx;
+                rec_y[off..off + 4].copy_from_slice(&out4);
+                out_patch[ty * 4 + r][tx * 4..tx * 4 + 4].copy_from_slice(&out4);
             }
         }
     }
@@ -1330,8 +1412,8 @@ fn eval_causal_intra_4x4(
 }
 fn eval_quadtree_inter_mix(ctx: &MbEncodeCtx<'_>, pred: &[[u8; 16]; 16], mv: MotionVec) -> MbCandidate {
     let (sy, pw, lq) = (&ctx.src.y, ctx.src.pw, ctx.lambda_q8);
-    let (mut split_mask, mut q4_all, mut q8_all) = (0u8, Vec::new(), Vec::new());
-    let mut rec_patch = [[0u8; 16]; 16];
+    let (mut split_mask, mut q4_all, mut q4_len) = (0u8, [[0i16; 16]; 16], 0usize);
+    let (mut q8_all, mut q8_len, mut rec_patch) = ([[0i16; 64]; 4], 0usize, [[0u8; 16]; 16]);
     let mv_bits = 24 + u64::from((mv.dx.unsigned_abs() + mv.dy.unsigned_abs()) * 2);
     let mut total_cost = (lq * mv_bits) >> 8;
     let spec4 = Tx4Spec {
@@ -1350,18 +1432,22 @@ fn eval_quadtree_inter_mix(ctx: &MbEncodeCtx<'_>, pred: &[[u8; 16]; 16], mv: Mot
         let cost4 = block_dist::<8, true>(sy, pw, ox, oy, &rec4) + ((lq * (4 + b4)) >> 8);
         if cost4 < cost8 {
             split_mask |= 1u8 << q_idx;
-            q4_all.extend_from_slice(&q4_v);
+            q4_all[q4_len..q4_len + 4].copy_from_slice(&q4_v);
+            q4_len += 4;
             total_cost += cost4;
             blit_quad8(&mut rec_patch, qx_i, qy_i, &rec4);
         } else {
-            q8_all.push(q8_v[0]);
+            q8_all[q8_len] = q8_v[0];
+            q8_len += 1;
             total_cost += cost8;
             blit_quad8(&mut rec_patch, qx_i, qy_i, &rec8);
         }
     }
-    let mut side_bytes = encode_mv_pair(mv);
-    side_bytes.push(split_mask);
-    MbCandidate::new(MB_QUADTREE_MIX, mv, side_bytes, q4_all, q8_all, rec_patch, total_cost)
+    let mp = encode_mv_pair(mv);
+    MbCandidate {
+        mode: MB_QUADTREE_MIX, mv, side: [mp[0], mp[1], split_mask], side_len: 3,
+        q4: q4_all, q4_len: q4_len as u8, q8: q8_all, q8_len: q8_len as u8, rec_patch, cost: total_cost,
+    }
 }
 fn predict_chroma_pair(
     profile: CodecProfile, mode: u8, mv: MotionVec, rec: &PaddedCanvas,
@@ -1384,10 +1470,14 @@ fn predict_chroma_pair(
         let luma_ac = compute_subsampled_luma_ac(&rec.y, rec.pw, bx, by);
         let (au, av) = unpack_cfl_pair(cfl_byte_fn(dc_u, dc_v, &luma_ac)?);
         let (mut pu, mut pv) = ([[0u8; 8]; 8], [[0u8; 8]; 8]);
+        let (par_u, par_v) = ([i32::from(dc_u), au], [i32::from(dc_v), av]);
         for r in 0..8usize {
-            for c in 0..8usize {
-                pu[r][c] = av1_cfl_sample(dc_u, au, i32::from(luma_ac[r][c]));
-                pv[r][c] = av1_cfl_sample(dc_v, av, i32::from(luma_ac[r][c]));
+            for o in [0usize, 2, 4, 6] {
+                let ac = [luma_ac[r][o], luma_ac[r][o + 1]];
+                let (mut u2, mut v2) = ([0u8; 2], [0u8; 2]);
+                cfl_row2_core(&ac, &par_u, &mut u2);
+                cfl_row2_core(&ac, &par_v, &mut v2);
+                (pu[r][o], pu[r][o + 1], pv[r][o], pv[r][o + 1]) = (u2[0], u2[1], v2[0], v2[1]);
             }
         }
         return Ok((pu, pv));
@@ -1423,7 +1513,8 @@ fn encode_chroma_macroblock(
             let ou = read_patch::<8>(&ctx.src.u, ctx.src.cw, cbx, cby);
             let ov = read_patch::<8>(&ctx.src.v, ctx.src.cw, cbx, cby);
             let packed = pack_cfl_pair(
-                fit_av1_cfl_alpha(&ou, luma_ac, dc_u), fit_av1_cfl_alpha(&ov, luma_ac, dc_v),
+                i32::from(fit_av1_cfl_alpha(&ou, luma_ac, dc_u)),
+                i32::from(fit_av1_cfl_alpha(&ov, luma_ac, dc_v)),
             );
             side.push(packed);
             Ok(packed)
@@ -1446,101 +1537,90 @@ pub(crate) fn decode_with_optional_prior(
 ) -> Result<()> { decode_substream_maybe_prior(slice, max_len, prior, out) }
 
 pub(crate) fn decode_video_frame_internal(
-    packet: &[u8], reference: Option<&Yuv420Frame>, max_bytes: usize,
-    resilient_heal: bool, priors: Option<FramePriors<'_>>,
+    packet: &[u8], rf: Option<&Yuv420Frame>, max_bytes: usize,
+    heal: bool, priors: Option<FramePriors<'_>>,
 ) -> Result<(Yuv420Frame, FrameSymbolObs)> {
-    let mut reader = Reader::new(packet);
-    expect_magic(&mut reader, &MAGIC_VIDEO_FRAME)?;
+    use CodecProfile as Cp;
+    const CVF: Error = Error::CorruptVideoFrame;
+    let mut rd = Reader::new(packet);
+    expect_magic(&mut rd, &MAGIC_VIDEO_FRAME)?;
     let mut meta = [0u8; 12];
-    meta.copy_from_slice(reader.read_bytes(12)?);
-    let (profile_kind, flags, qstep_u8, refresh_col_u8) = (meta[0], meta[1], meta[2], meta[3]);
-    let width = usize::from(u16::from_le_bytes([meta[4], meta[5]]));
-    let height = usize::from(u16::from_le_bytes([meta[6], meta[7]]));
-    let expected_ref_crc = u32::from_le_bytes([meta[8], meta[9], meta[10], meta[11]]);
-    let (orig_len_u32, expected_hdr_crc) = (reader.read_u32_le()?, reader.read_u32_le()?);
-    let body = reader.read_bytes(packet.len().saturating_sub(24))?;
-    reader.finish()?;
-
-    if (flags & VF_COMPACT_V2) != 0 {
-        let allowed = VF_LOOP_FILTER | VF_LZ_SIDE | VF_INTRA_REFRESH | VF_COMPACT_V2 | VF_KNOCKOUT_RAW_MV;
-        if (flags & !allowed) != 0 || (profile_kind & 0x0F) != (CodecProfile::Compact as u8) {
-            return Err(Error::UnsupportedFormat);
-        }
+    meta.copy_from_slice(rd.read_bytes(12)?);
+    let (pk, fl, qs, rcol) = (meta[0], meta[1], meta[2], meta[3]);
+    let w = u16::from_le_bytes([meta[4], meta[5]]) as usize;
+    let h = u16::from_le_bytes([meta[6], meta[7]]) as usize;
+    let exp_ref = u32::from_le_bytes([meta[8], meta[9], meta[10], meta[11]]);
+    let (olen, exp_hdr) = (rd.read_u32_le()?, rd.read_u32_le()?);
+    let body = rd.read_bytes(packet.len().saturating_sub(24))?;
+    rd.finish()?;
+    if (fl & VF_COMPACT_V2) != 0 {
+        let ok = VF_LOOP_FILTER | VF_LZ_SIDE | VF_INTRA_REFRESH | VF_COMPACT_V2 | VF_KNOCKOUT_RAW_MV;
+        if (fl & !ok) != 0 || (pk & 0x0F) != (Cp::Compact as u8) { return Err(Error::UnsupportedFormat); }
         return crate::compact_v2::decode_compact_frame_internal(
-            meta, orig_len_u32, expected_hdr_crc, body, reference, max_bytes, resilient_heal, priors,
+            meta, olen, exp_hdr, body, rf, max_bytes, heal, priors,
         );
     }
-    if (flags & !(VF_LOOP_FILTER | VF_LZ_SIDE | VF_INTRA_REFRESH)) != 0 || (profile_kind & 0x08) != 0 {
+    if (fl & !(VF_LOOP_FILTER | VF_LZ_SIDE | VF_INTRA_REFRESH)) != 0 || (pk & 0x08) != 0 {
         return Err(Error::UnsupportedFormat);
     }
-    if qstep_u8 == 0 || qstep_u8 > 64 { return Err(Error::CorruptVideoFrame); }
-    let profile = CodecProfile::from_wire_id(profile_kind & 0x07)?;
-    if profile == CodecProfile::Compact { return Err(Error::UnsupportedFormat); }
-    let kind = match profile_kind >> 4 {
+    if qs == 0 || qs > 64 { return Err(CVF); }
+    let profile = Cp::from_wire_id(pk & 0x07)?;
+    if profile == Cp::Compact { return Err(Error::UnsupportedFormat); }
+    let kind = match pk >> 4 {
         0 => FrameKind::Key, 1 => FrameKind::Inter, _ => return Err(Error::UnsupportedFormat),
     };
-    let (y_len, uv_len) = validate_yuv420_dims(width, height, max_bytes)?;
-    if (orig_len_u32 as usize) != y_len + uv_len * 2 { return Err(Error::CorruptVideoFrame); }
-    if framed_header_crc(&MAGIC_VIDEO_FRAME, &meta, orig_len_u32, body) != expected_hdr_crc {
+    let (y_len, uv_len) = validate_yuv420_dims(w, h, max_bytes)?;
+    if (olen as usize) != y_len + uv_len * 2 { return Err(CVF); }
+    if framed_header_crc(&MAGIC_VIDEO_FRAME, &meta, olen, body) != exp_hdr {
         return Err(Error::ChecksumMismatch);
     }
-    let (ref_canvas, reference_mismatched) = resolve_decode_reference(
-        kind, reference, width, height, expected_ref_crc, max_bytes, resilient_heal,
-    )?;
+    let (rc, ref_bad) = resolve_decode_reference(kind, rf, w, h, exp_ref, max_bytes, heal)?;
     let mut br = Reader::new(body);
-    let (loop_filter, use_lz_side) = ((flags & VF_LOOP_FILTER) != 0, (flags & VF_LZ_SIDE) != 0);
-    let sao_params = if loop_filter && profile == CodecProfile::HevcH265 {
-        Some(HevcSaoParams::from_bytes(br.read_bytes(6)?)?)
-    } else { None };
-    let cdef_byte = if loop_filter && profile == CodecProfile::Av1 { br.read_u8()? } else { 0 };
-    let (mode_s, side_s, res4_s, res8_s) =
+    let (lf, lz_s) = ((fl & VF_LOOP_FILTER) != 0, (fl & VF_LZ_SIDE) != 0);
+    let sao = if lf && profile == Cp::HevcH265 { Some(HevcSaoParams::from_bytes(br.read_bytes(6)?)?) }
+        else { None };
+    let cdef = if lf && profile == Cp::Av1 { br.read_u8()? } else { 0 };
+    let (ms, ss, r4s, r8s) =
         (br.read_substream()?, br.read_substream()?, br.read_substream()?, br.read_substream()?);
-    let expected_rec_crc = br.read_u32_le()?;
+    let exp_rec = br.read_u32_le()?;
     br.finish()?;
-    let mut rec = PaddedCanvas::new_blank(width, height);
-    let (mb_cols, mb_rows) = (rec.pw / 16, rec.ph / 16);
-    let num_mbs = mb_rows.checked_mul(mb_cols).ok_or(Error::OutputTooLarge)?;
+    let mut rec = PaddedCanvas::new_blank(w, h);
+    let (mc, mr) = (rec.pw / 16, rec.ph / 16);
+    let nmbs = mr.checked_mul(mc).ok_or(Error::OutputTooLarge)?;
     let (mut modes, mut side) = (Vec::new(), Vec::new());
-    decode_with_optional_prior(mode_s, num_mbs, priors.map(|p| p.mode), &mut modes)?;
-    if modes.len() != num_mbs { return Err(Error::CorruptVideoFrame); }
-    let max_side = num_mbs.checked_mul(8).ok_or(Error::OutputTooLarge)?;
-    if use_lz_side { side = decompress_lz_split_with_limit(side_s, max_side)?; }
-    else { decode_with_optional_prior(side_s, max_side, priors.map(|p| p.side), &mut side)?; }
-    let max_b4 = num_mbs.checked_mul(24).ok_or(Error::OutputTooLarge)?;
-    let max_b8 = num_mbs.checked_mul(4).ok_or(Error::OutputTooLarge)?;
-    let (blocks4, res4_obs) = decode_residual_blocks_with_priors(
-        res4_s, &ZIGZAG_4X4, &MAGIC_RESIDUAL_4X4, max_b4, priors.map(|p| p.res),
+    decode_with_optional_prior(ms, nmbs, priors.map(|p| p.mode), &mut modes)?;
+    if modes.len() != nmbs { return Err(CVF); }
+    let max_s = nmbs.checked_mul(8).ok_or(Error::OutputTooLarge)?;
+    if lz_s { side = decompress_lz_split_with_limit(ss, max_s)?; }
+    else { decode_with_optional_prior(ss, max_s, priors.map(|p| p.side), &mut side)?; }
+    let max_b4 = nmbs.checked_mul(24).ok_or(Error::OutputTooLarge)?;
+    let max_b8 = nmbs.checked_mul(4).ok_or(Error::OutputTooLarge)?;
+    let (b4, r4_obs) = decode_residual_blocks_with_priors(
+        r4s, &ZIGZAG_4X4, &MAGIC_RESIDUAL_4X4, max_b4, priors.map(|p| p.res),
     )?;
-    let (blocks8, res8_obs) = decode_residual_blocks_with_priors(
-        res8_s, &ZIGZAG_8X8, &MAGIC_RESIDUAL_8X8, max_b8, priors.map(|p| p.res),
+    let (b8, r8_obs) = decode_residual_blocks_with_priors(
+        r8s, &ZIGZAG_8X8, &MAGIC_RESIDUAL_8X8, max_b8, priors.map(|p| p.res),
     )?;
-    let mut cursor = MbDecodeCursor {
-        profile, kind, qstep: i32::from(qstep_u8), ref_canvas: ref_canvas.as_ref(),
-        side: &side, side_pos: 0, blocks4: &blocks4, idx4: 0, blocks8: &blocks8, idx8: 0,
+    let mut cur = MbDecodeCursor {
+        profile, kind, qstep: i32::from(qs), ref_canvas: rc.as_ref(),
+        side: &side, side_pos: 0, blocks4: &b4, idx4: 0, blocks8: &b8, idx8: 0,
     };
-    for mby in 0..mb_rows {
-        for mbx in 0..mb_cols {
-            let mode = modes[mby * mb_cols + mbx];
-            if (flags & VF_INTRA_REFRESH) != 0 && kind == FrameKind::Inter
-                && mbx == usize::from(refresh_col_u8)
+    for mby in 0..mr {
+        for mbx in 0..mc {
+            let mode = modes[mby * mc + mbx];
+            if (fl & VF_INTRA_REFRESH) != 0 && kind == FrameKind::Inter && mbx == rcol as usize
                 && matches!(mode, MB_INTER_SKIP | MB_INTER_8X8 | MB_INTER_4X4 | MB_QUADTREE_MIX)
-            { return Err(Error::CorruptVideoFrame); }
+            { return Err(CVF); }
             let (bx, by) = (mbx * 16, mby * 16);
-            let mv = decode_luma_macroblock(&mut cursor, &mut rec, mode, bx, by)?;
-            decode_chroma_macroblock(&mut cursor, &mut rec, mode, mv, bx, by)?;
+            let mv = decode_luma_macroblock(&mut cur, &mut rec, mode, bx, by)?;
+            decode_chroma_macroblock(&mut cur, &mut rec, mode, mv, bx, by)?;
         }
     }
-    if cursor.side_pos != side.len() || cursor.idx4 != blocks4.len() || cursor.idx8 != blocks8.len() {
-        return Err(Error::CorruptVideoFrame);
-    }
-    if loop_filter {
-        apply_loop_filter(profile, &mut rec.y, rec.pw, width, height, qstep_u8, sao_params, cdef_byte);
-    }
-    let out_frame = rec.to_frame(width, height);
-    if !reference_mismatched && out_frame.digest_crc32() != expected_rec_crc {
-        return Err(Error::ChecksumMismatch);
-    }
-    Ok((out_frame, FrameSymbolObs { modes, side, res4: res4_obs, res8: res8_obs }))
+    if cur.side_pos != side.len() || cur.idx4 != b4.len() || cur.idx8 != b8.len() { return Err(CVF); }
+    if lf { apply_loop_filter(profile, &mut rec.y, rec.pw, w, h, qs, sao, cdef); }
+    let out = rec.to_frame(w, h);
+    if !ref_bad && out.digest_crc32() != exp_rec { return Err(Error::ChecksumMismatch); }
+    Ok((out, FrameSymbolObs { modes, side, res4: r4_obs, res8: r8_obs }))
 }
 struct MbDecodeCursor<'a> {
     profile: CodecProfile, kind: FrameKind, qstep: i32, ref_canvas: Option<&'a PaddedCanvas>,
@@ -1573,38 +1653,38 @@ impl<'a> MbDecodeCursor<'a> {
 fn decode_luma_macroblock(
     cur: &mut MbDecodeCursor<'_>, rec: &mut PaddedCanvas, mode: u8, bx: usize, by: usize,
 ) -> Result<MotionVec> {
-    let stride = rec.pw;
-    let qstep = cur.qstep.max(1);
+    const CVF: Error = Error::CorruptVideoFrame;
+    let (st, qs) = (rec.pw, cur.qstep.max(1));
     match mode {
         0..=3 | MB_INTER_8X8 => {
             let (pred, mv) = if mode == MB_INTER_8X8 {
-                let (ref_c, mv) = (cur.require_inter_ref()?, cur.next_mv()?);
-                (fetch_motion_patch::<16, 16>(&ref_c.y, stride, rec.ph, bx, by, mv.dx, mv.dy), mv)
+                let (rc, mv) = (cur.require_inter_ref()?, cur.next_mv()?);
+                (fetch_motion_patch::<16, 16>(&rc.y, st, rec.ph, bx, by, mv.dx, mv.dy), mv)
             } else {
-                (predict_intra_block::<16>(cur.profile, mode - MB_INTRA_8X8_BASE, &rec.y, stride, bx, by),
+                (predict_intra_block::<16>(cur.profile, mode - MB_INTRA_8X8_BASE, &rec.y, st, bx, by),
                  MotionVec::default())
             };
-            decode_tiled::<16, 8, 64, _>(&mut rec.y, stride, bx, by, &pred, |_, _, _| {
-                Ok(inverse_dct_8x8(&dequantize_block(cur.next_q8()?, qstep)))
+            decode_tiled::<16, 8, 64, _>(&mut rec.y, st, bx, by, &pred, |_, _, _| {
+                Ok(inverse_dct_8x8(&dequantize_block(cur.next_q8()?, qs)))
             })?;
             Ok(mv)
         }
         4..=7 | 13..=16 => {
-            let is_idtx = mode >= MB_AV1_INTRA_IDTX_BASE;
-            if is_idtx && cur.profile != CodecProfile::Av1 { return Err(Error::CorruptVideoFrame); }
-            let sub = if is_idtx { mode - MB_AV1_INTRA_IDTX_BASE } else { mode - MB_INTRA_4X4_BASE };
-            let spec = Tx4Spec {
-                profile: cur.profile, is_intra: true, is_screen_idtx: is_idtx, submode: sub, qstep: cur.qstep,
+            let idtx = mode >= MB_AV1_INTRA_IDTX_BASE;
+            if idtx && cur.profile != CodecProfile::Av1 { return Err(CVF); }
+            let sub = if idtx { mode - MB_AV1_INTRA_IDTX_BASE } else { mode - MB_INTRA_4X4_BASE };
+            let sp = Tx4Spec {
+                profile: cur.profile, is_intra: true, is_screen_idtx: idtx, submode: sub, qstep: cur.qstep,
             };
             for ty in 0..4usize {
                 for tx in 0..4usize {
-                    let (sbx, sby) = (bx + tx * 4, by + ty * 4);
-                    let pred = predict_intra_block::<4>(cur.profile, sub, &rec.y, stride, sbx, sby);
-                    let d_blk = inverse_luma_4x4(spec, &rec.y, stride, sbx, sby, cur.next_q4()?);
+                    let (sx, sy) = (bx + tx * 4, by + ty * 4);
+                    let pred = predict_intra_block::<4>(cur.profile, sub, &rec.y, st, sx, sy);
+                    let d = inverse_luma_4x4(sp, &rec.y, st, sx, sy, cur.next_q4()?);
                     for r in 0..4usize {
                         for c in 0..4usize {
-                            rec.y[(sby + r) * stride + sbx + c] =
-                                clip_u8(i32::from(pred[r][c]) + i32::from(d_blk[r * 4 + c]));
+                            rec.y[(sy + r) * st + sx + c] =
+                                clip_u8(i32::from(pred[r][c]) + i32::from(d[r * 4 + c]));
                         }
                     }
                 }
@@ -1612,54 +1692,53 @@ fn decode_luma_macroblock(
             Ok(MotionVec::default())
         }
         MB_INTER_SKIP => {
-            let ref_y = &cur.require_inter_ref()?.y;
-            let pred = fetch_motion_patch::<16, 16>(ref_y, stride, rec.ph, bx, by, 0, 0);
-            write_patch::<16>(&mut rec.y, stride, bx, by, &pred);
+            let p = fetch_motion_patch::<16, 16>(&cur.require_inter_ref()?.y, st, rec.ph, bx, by, 0, 0);
+            write_patch::<16>(&mut rec.y, st, bx, by, &p);
             Ok(MotionVec::default())
         }
         MB_INTER_4X4 | MB_AV1_IBC_IDTX => {
-            let is_ibc = mode == MB_AV1_IBC_IDTX;
-            let (pred, mv) = if is_ibc {
-                if cur.profile != CodecProfile::Av1 { return Err(Error::CorruptVideoFrame); }
+            let ibc = mode == MB_AV1_IBC_IDTX;
+            let (pred, mv) = if ibc {
+                if cur.profile != CodecProfile::Av1 { return Err(CVF); }
                 let mv = cur.next_mv()?;
-                let _ = validate_causal_ibc(stride, bx, by, mv.dx, mv.dy)?;
-                (fetch_motion_patch::<16, 16>(&rec.y, stride, rec.ph, bx, by, mv.dx, mv.dy), mv)
+                let _ = validate_causal_ibc(st, bx, by, mv.dx, mv.dy)?;
+                (fetch_motion_patch::<16, 16>(&rec.y, st, rec.ph, bx, by, mv.dx, mv.dy), mv)
             } else {
-                let (ref_c, mv) = (cur.require_inter_ref()?, cur.next_mv()?);
-                (fetch_motion_patch::<16, 16>(&ref_c.y, stride, rec.ph, bx, by, mv.dx, mv.dy), mv)
+                let (rc, mv) = (cur.require_inter_ref()?, cur.next_mv()?);
+                (fetch_motion_patch::<16, 16>(&rc.y, st, rec.ph, bx, by, mv.dx, mv.dy), mv)
             };
-            let spec = Tx4Spec {
-                profile: if is_ibc { CodecProfile::Av1 } else { cur.profile },
-                is_intra: false, is_screen_idtx: is_ibc, submode: 0, qstep: cur.qstep,
+            let sp = Tx4Spec {
+                profile: if ibc { CodecProfile::Av1 } else { cur.profile },
+                is_intra: false, is_screen_idtx: ibc, submode: 0, qstep: cur.qstep,
             };
-            decode_tiled::<16, 4, 16, _>(&mut rec.y, stride, bx, by, &pred, |p, sx, sy| {
-                Ok(inverse_luma_4x4(spec, p, stride, sx, sy, cur.next_q4()?))
+            decode_tiled::<16, 4, 16, _>(&mut rec.y, st, bx, by, &pred, |p, sx, sy| {
+                Ok(inverse_luma_4x4(sp, p, st, sx, sy, cur.next_q4()?))
             })?;
             Ok(mv)
         }
         MB_QUADTREE_MIX => {
-            let (ref_c, mv, split_mask) = (cur.require_inter_ref()?, cur.next_mv()?, cur.next_side()?);
-            if (split_mask & 0xF0) != 0 { return Err(Error::CorruptVideoFrame); }
-            let pred = fetch_motion_patch::<16, 16>(&ref_c.y, stride, rec.ph, bx, by, mv.dx, mv.dy);
-            let spec4 = Tx4Spec {
+            let (rc, mv, sm) = (cur.require_inter_ref()?, cur.next_mv()?, cur.next_side()?);
+            if (sm & 0xF0) != 0 { return Err(CVF); }
+            let pred = fetch_motion_patch::<16, 16>(&rc.y, st, rec.ph, bx, by, mv.dx, mv.dy);
+            let sp4 = Tx4Spec {
                 profile: cur.profile, is_intra: false, is_screen_idtx: false, submode: 0, qstep: cur.qstep,
             };
-            for q_idx in 0..4usize {
-                let (qx_i, qy_i) = (q_idx & 1, q_idx >> 1);
-                let (ox, oy, qpred) = (bx + qx_i * 8, by + qy_i * 8, extract_quad8(&pred, qx_i, qy_i));
-                if (split_mask & (1u8 << q_idx)) != 0 {
-                    decode_tiled::<8, 4, 16, _>(&mut rec.y, stride, ox, oy, &qpred, |p, sx, sy| {
-                        Ok(inverse_luma_4x4(spec4, p, stride, sx, sy, cur.next_q4()?))
+            for q in 0..4usize {
+                let (qx, qy) = (q & 1, q >> 1);
+                let (ox, oy, qp) = (bx + qx * 8, by + qy * 8, extract_quad8(&pred, qx, qy));
+                if (sm & (1u8 << q)) != 0 {
+                    decode_tiled::<8, 4, 16, _>(&mut rec.y, st, ox, oy, &qp, |p, sx, sy| {
+                        Ok(inverse_luma_4x4(sp4, p, st, sx, sy, cur.next_q4()?))
                     })?;
                 } else {
-                    decode_tiled::<8, 8, 64, _>(&mut rec.y, stride, ox, oy, &qpred, |_, _, _| {
-                        Ok(inverse_dct_8x8(&dequantize_block(cur.next_q8()?, qstep)))
+                    decode_tiled::<8, 8, 64, _>(&mut rec.y, st, ox, oy, &qp, |_, _, _| {
+                        Ok(inverse_dct_8x8(&dequantize_block(cur.next_q8()?, qs)))
                     })?;
                 }
             }
             Ok(mv)
         }
-        _ => Err(Error::CorruptVideoFrame),
+        _ => Err(CVF),
     }
 }
 fn decode_chroma_macroblock(
@@ -1667,18 +1746,18 @@ fn decode_chroma_macroblock(
 ) -> Result<()> {
     let (cbx, cby) = (bx >> 1, by >> 1);
     if mode == MB_INTER_SKIP {
-        let ref_c = cur.ref_canvas.ok_or(Error::ReferenceMismatch)?;
-        write_patch::<8>(&mut rec.u, rec.cw, cbx, cby, &read_patch::<8>(&ref_c.u, rec.cw, cbx, cby));
-        write_patch::<8>(&mut rec.v, rec.cw, cbx, cby, &read_patch::<8>(&ref_c.v, rec.cw, cbx, cby));
+        let rc = cur.ref_canvas.ok_or(Error::ReferenceMismatch)?;
+        write_patch::<8>(&mut rec.u, rec.cw, cbx, cby, &read_patch::<8>(&rc.u, rec.cw, cbx, cby));
+        write_patch::<8>(&mut rec.v, rec.cw, cbx, cby, &read_patch::<8>(&rc.v, rec.cw, cbx, cby));
         return Ok(());
     }
-    let (pred_u, pred_v) = predict_chroma_pair(
+    let (pu, pv) = predict_chroma_pair(
         cur.profile, mode, mv, rec, cur.ref_canvas, bx, by, |_, _, _| cur.next_side(),
     )?;
-    let (spec, stride) = (chroma_tx_spec(mode, cur.qstep), rec.cw);
-    for (plane, pred) in [(&mut rec.u, &pred_u), (&mut rec.v, &pred_v)] {
-        decode_tiled::<8, 4, 16, _>(plane, stride, cbx, cby, pred, |p, sx, sy| {
-            Ok(inverse_luma_4x4(spec, p, stride, sx, sy, cur.next_q4()?))
+    let (sp, st) = (chroma_tx_spec(mode, cur.qstep), rec.cw);
+    for (plane, pred) in [(&mut rec.u, &pu), (&mut rec.v, &pv)] {
+        decode_tiled::<8, 4, 16, _>(plane, st, cbx, cby, pred, |p, sx, sy| {
+            Ok(inverse_luma_4x4(sp, p, st, sx, sy, cur.next_q4()?))
         })?;
     }
     Ok(())
@@ -1689,17 +1768,17 @@ mod ibc_causal_tests {
     use crate::wire::Error;
     #[test]
     fn validate_causal_ibc_accepts_upper_left_overlap_and_rejects_non_causal() {
-        let (stride, bx, by) = (1280usize, 64usize, 64usize);
+        let (st, bx, by) = (1280usize, 64usize, 64usize);
         for dy in [-12i8, -8, -4, 0] {
             for dx in [-64i8, -32, -16] {
-                let exp = Ok(((bx as isize + dx as isize) as usize, (by as isize + dy as isize) as usize));
-                assert_eq!(validate_causal_ibc(stride, bx, by, dx, dy), exp);
+                let e = Ok(((bx as isize + dx as isize) as usize, (by as isize + dy as isize) as usize));
+                assert_eq!(validate_causal_ibc(st, bx, by, dx, dy), e);
             }
-            for bad_dx in [-12i8, 0, 16] {
-                assert_eq!(validate_causal_ibc(stride, bx, by, bad_dx, dy), Err(Error::CorruptVideoFrame));
+            for bad in [-12i8, 0, 16] {
+                assert_eq!(validate_causal_ibc(st, bx, by, bad, dy), Err(Error::CorruptVideoFrame));
             }
         }
-        assert_eq!(validate_causal_ibc(stride, bx, by, 32, -16), Ok((96, 48)));
-        assert_eq!(validate_causal_ibc(stride, bx, by, -32, 4), Err(Error::CorruptVideoFrame));
+        assert_eq!(validate_causal_ibc(st, bx, by, 32, -16), Ok((96, 48)));
+        assert_eq!(validate_causal_ibc(st, bx, by, -32, 4), Err(Error::CorruptVideoFrame));
     }
 }

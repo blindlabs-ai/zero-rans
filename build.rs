@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-const KERNELS: [&str; 8] = [
+const KERNELS: [&str; 10] = [
     "paeth_pred8",
     "grad_socket8",
     "sub_mod256_8",
@@ -12,6 +12,8 @@ const KERNELS: [&str; 8] = [
     "nc_hash_o2_8",
     "nc_hash4_8",
     "nc_mix3_prob12_8",
+    "probe_tag8_ballot",
+    "match_eq32_len",
 ];
 
 const ZCC_NATIVE_BINDINGS: &str = r#"mod zcc_native {
@@ -39,6 +41,10 @@ const ZCC_NATIVE_BINDINGS: &str = r#"mod zcc_native {
         fn zero_cc_nc_hash4_8_batch(
             b0: *const i32, b1: *const i32, b2: *const i32, b3: *const i32, out: *mut i32, n: usize,
         );
+        fn zero_cc_probe_tag8_ballot(
+            slots: *const u32, mask: *const u32, tag: *const u32, out_mask: *mut u32,
+        );
+        fn zero_cc_match_eq32_len(a: *const u8, b: *const u8, out_len: *mut u32);
     }
 
     #[inline]
@@ -125,6 +131,20 @@ const ZCC_NATIVE_BINDINGS: &str = r#"mod zcc_native {
             );
         }
     }
+    #[inline]
+    pub fn probe_tag8_ballot(
+        slots: &[u32; 8], mask: &[u32; 1], tag: &[u32; 1], out_mask: &mut [u32; 1],
+    ) {
+        unsafe {
+            zero_cc_probe_tag8_ballot(
+                slots.as_ptr(), mask.as_ptr(), tag.as_ptr(), out_mask.as_mut_ptr(),
+            );
+        }
+    }
+    #[inline]
+    pub fn match_eq32_len(a: &[u8; 32], b: &[u8; 32], out_len: &mut [u32; 1]) {
+        unsafe { zero_cc_match_eq32_len(a.as_ptr(), b.as_ptr(), out_len.as_mut_ptr()) };
+    }
 }
 "#;
 
@@ -132,6 +152,12 @@ fn resolve_zero_cc_bin() -> PathBuf {
     if let Some(val) = env::var_os("ZERO_CC_BIN") {
         if !val.is_empty() {
             return PathBuf::from(val);
+        }
+    }
+    if let Some(dir) = env::var_os("CARGO_MANIFEST_DIR") {
+        let sibling = PathBuf::from(dir).join("../zero-cc/target/release/zero-cc");
+        if sibling.exists() {
+            return sibling;
         }
     }
     if let Some(home) = env::var_os("HOME") {
