@@ -1,14 +1,13 @@
+# Copyright 2026 BlindLabs
 [package]
-name = "rans8"
-version = "0.1.0"
+name = "rans8_rt"
+version = "0.2.1"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
 description = "Vendored zero-rans-rattle 8-way interleaved 12-bit rANS codec (Rattle #![dialect(Rust)])"
 
 [lib]
-name = "rans8"
+name = "rans8_rt"
 path = "src/lib.rt"
-
-[workspace]
 
 [dependencies]

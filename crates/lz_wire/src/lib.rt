@@ -1,0 +1,490 @@
+#![dialect(Rust)]
+// Copyright 2026 BlindLabs
+
+//! BlindLabs `zero-rans-rattle` byte filters, LZ77 coder, and `ZR01` wire container.
+//!
+//! Dialect: `#![dialect(Rust)]` so `src/lib.rt` dual-compiles with `rustc` under a
+//! strict 1-line diff (stripping line 1). Pure `std.*` AnTT proofs live in
+//! `specs/LzWire.antt` and `proofs/LzWire.antt` (0 axioms, 0 holes, 0 native ext).
+//!
+//! Wire layout (`ZR01` frame):
+//! - bytes `0..4`: `ZR_MAGIC` (`"ZR01"`)
+//! - byte `4`: flags (`bits 0..=1`: `FilterKind`, `bit 2`: `uses_lz`, `bit 3`: `uses_rans`, `bits 4..=7`: 0)
+//! - bytes `5..8`: reserved (`[0, 0, 0]`, rejected if non-zero)
+//! - bytes `8..12`: `orig_len` (`u32` LE)
+//! - bytes `12..16`: `payload_len` (`u32` LE)
+//! - bytes `16..24`: `checksum` (`u64` LE, caller-defined payload/plaintext digest)
+//! - bytes `24..24 + payload_len`: `payload`
+//! - bytes `24 + payload_len..28 + payload_len`: IEEE 802.3 CRC32 trailer over all preceding bytes
+
+pub const ZR_MAGIC: [u8; 4] = [0x5A, 0x52, 0x30, 0x31];
+
+const FLAG_USES_LZ: u8 = 0x04;
+const FLAG_USES_RANS: u8 = 0x08;
+const FLAG_RESERVED_MASK: u8 = 0xF0;
+const HEADER_LEN: usize = 24;
+const TRAILER_LEN: usize = 4;
+const MIN_FRAME_LEN: usize = HEADER_LEN + TRAILER_LEN;
+
+const MIN_MATCH: usize = 4;
+const MAX_OFFSET: usize = 65_535;
+const HASH_BITS: u32 = 12;
+const HASH_SIZE: usize = 1 << HASH_BITS;
+const HASH_MUL: u32 = 0x9E37_79B1;
+const CRC32_POLY: u32 = 0xEDB8_8320;
+
+const ERR_BAD_MAGIC: u32 = 1;
+const ERR_BAD_FLAGS: u32 = 2;
+const ERR_TRUNCATED: u32 = 3;
+const ERR_TRAILING: u32 = 4;
+const ERR_BAD_CRC: u32 = 5;
+const ERR_CORRUPT_LZ: u32 = 6;
+const ERR_LEN_MISMATCH: u32 = 7;
+const ERR_BAD_RESERVED: u32 = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterKind {
+    Raw = 0,
+    Delta = 1,
+    XorPrev = 2,
+    NibbleSplit = 3,
+}
+
+impl FilterKind {
+    fn from_u8(tag: u8) -> Result<Self, WireErr> {
+        match tag {
+            0 => Ok(FilterKind::Raw),
+            1 => Ok(FilterKind::Delta),
+            2 => Ok(FilterKind::XorPrev),
+            3 => Ok(FilterKind::NibbleSplit),
+            _ => Err(wire_err(ERR_BAD_FLAGS, "unknown filter tag")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireErr {
+    pub code: u32,
+    pub msg: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireFrame {
+    pub filter: FilterKind,
+    pub uses_lz: bool,
+    pub uses_rans: bool,
+    pub orig_len: u32,
+    pub checksum: u64,
+    pub payload: Vec<u8>,
+}
+
+fn wire_err(code: u32, msg: &str) -> WireErr {
+    WireErr {
+        code,
+        msg: msg.to_string(),
+    }
+}
+
+const fn build_crc32_table() -> [u32; 256] {
+    let mut tbl = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0u32;
+        while bit < 8 {
+            if (c & 1) != 0 {
+                c = (c >> 1) ^ CRC32_POLY;
+            } else {
+                c >>= 1;
+            }
+            bit += 1;
+        }
+        tbl[i] = c;
+        i += 1;
+    }
+    tbl
+}
+
+static CRC32_TABLE: [u32; 256] = build_crc32_table();
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+    }
+    !crc
+}
+
+pub fn apply_filter(kind: FilterKind, input: &[u8]) -> Vec<u8> {
+    let n = input.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; n];
+    match kind {
+        FilterKind::Raw => {
+            out.copy_from_slice(input);
+        }
+        FilterKind::Delta => {
+            out[0] = input[0];
+            for i in 1..n {
+                out[i] = input[i].wrapping_sub(input[i - 1]);
+            }
+        }
+        FilterKind::XorPrev => {
+            out[0] = input[0];
+            for i in 1..n {
+                out[i] = input[i] ^ input[i - 1];
+            }
+        }
+        FilterKind::NibbleSplit => {
+            let pairs = n / 2;
+            for i in 0..pairs {
+                let a = input[2 * i];
+                let b = input[2 * i + 1];
+                out[i] = (a & 0xF0) | (b >> 4);
+                out[pairs + i] = ((a & 0x0F) << 4) | (b & 0x0F);
+            }
+            if (n & 1) != 0 {
+                out[n - 1] = input[n - 1];
+            }
+        }
+    }
+    out
+}
+
+pub fn invert_filter(kind: FilterKind, input: &[u8]) -> Result<Vec<u8>, WireErr> {
+    let n = input.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = vec![0u8; n];
+    match kind {
+        FilterKind::Raw => {
+            out.copy_from_slice(input);
+        }
+        FilterKind::Delta => {
+            let mut acc = input[0];
+            out[0] = acc;
+            for i in 1..n {
+                acc = acc.wrapping_add(input[i]);
+                out[i] = acc;
+            }
+        }
+        FilterKind::XorPrev => {
+            let mut acc = input[0];
+            out[0] = acc;
+            for i in 1..n {
+                acc ^= input[i];
+                out[i] = acc;
+            }
+        }
+        FilterKind::NibbleSplit => {
+            let pairs = n / 2;
+            for i in 0..pairs {
+                let hi = input[i];
+                let lo = input[pairs + i];
+                out[2 * i] = (hi & 0xF0) | (lo >> 4);
+                out[2 * i + 1] = ((hi & 0x0F) << 4) | (lo & 0x0F);
+            }
+            if (n & 1) != 0 {
+                out[n - 1] = input[n - 1];
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[inline]
+fn read_u32_le(src: &[u8], pos: usize) -> u32 {
+    u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]])
+}
+
+#[inline]
+fn read_u64_le(src: &[u8], pos: usize) -> u64 {
+    u64::from_le_bytes([
+        src[pos],
+        src[pos + 1],
+        src[pos + 2],
+        src[pos + 3],
+        src[pos + 4],
+        src[pos + 5],
+        src[pos + 6],
+        src[pos + 7],
+    ])
+}
+
+#[inline]
+fn hash4(v: u32) -> usize {
+    (v.wrapping_mul(HASH_MUL) >> (32 - HASH_BITS)) as usize
+}
+
+#[inline]
+fn push_var_len(out: &mut Vec<u8>, mut extra: usize) {
+    while extra >= 255 {
+        out.push(255u8);
+        extra -= 255;
+    }
+    out.push(extra as u8);
+}
+
+#[inline]
+fn read_var_len(src: &[u8], pos: &mut usize, max_extra: usize) -> Result<usize, WireErr> {
+    let mut total = 0usize;
+    loop {
+        if *pos >= src.len() {
+            return Err(wire_err(ERR_TRUNCATED, "truncated LZ length extension"));
+        }
+        let b = usize::from(src[*pos]);
+        *pos += 1;
+        total = total
+            .checked_add(b)
+            .ok_or_else(|| wire_err(ERR_CORRUPT_LZ, "LZ length overflow"))?;
+        if total > max_extra {
+            return Err(wire_err(ERR_LEN_MISMATCH, "LZ length exceeds expected"));
+        }
+        if b < 255 {
+            return Ok(total);
+        }
+    }
+}
+
+fn emit_literals_only(out: &mut Vec<u8>, literals: &[u8]) {
+    let lit_len = literals.len();
+    let lit_nib = if lit_len < 15 { lit_len } else { 15 };
+    out.push((lit_nib << 4) as u8);
+    if lit_len >= 15 {
+        push_var_len(out, lit_len - 15);
+    }
+    out.extend_from_slice(literals);
+}
+
+fn emit_sequence(out: &mut Vec<u8>, literals: &[u8], offset: u16, match_len: usize) {
+    let lit_len = literals.len();
+    let lit_nib = if lit_len < 15 { lit_len } else { 15 };
+    let m_adj = match_len - MIN_MATCH + 1;
+    let mat_nib = if m_adj < 15 { m_adj } else { 15 };
+    out.push(((lit_nib << 4) | mat_nib) as u8);
+    if lit_len >= 15 {
+        push_var_len(out, lit_len - 15);
+    }
+    out.extend_from_slice(literals);
+    out.extend_from_slice(&offset.to_le_bytes());
+    if mat_nib == 15 {
+        push_var_len(out, m_adj - 15);
+    }
+}
+
+fn match_len_fast(input: &[u8], cand: usize, pos: usize) -> usize {
+    let n = input.len();
+    let mut mlen = MIN_MATCH;
+    while pos + mlen + 8 <= n {
+        let diff = read_u64_le(input, cand + mlen) ^ read_u64_le(input, pos + mlen);
+        if diff != 0 {
+            return mlen + (diff.trailing_zeros() as usize >> 3);
+        }
+        mlen += 8;
+    }
+    while pos + mlen < n && input[cand + mlen] == input[pos + mlen] {
+        mlen += 1;
+    }
+    mlen
+}
+
+pub fn lz_compress(input: &[u8]) -> Vec<u8> {
+    let n = input.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(n + (n / 255) + 4);
+    if n < MIN_MATCH {
+        emit_literals_only(&mut out, input);
+        return out;
+    }
+    let mut table = vec![0u32; HASH_SIZE];
+    let mut anchor = 0usize;
+    let mut pos = 0usize;
+    let mut miss = 0usize;
+    let limit = n - MIN_MATCH;
+    while pos <= limit {
+        let v = read_u32_le(input, pos);
+        let h = hash4(v);
+        let prev_plus1 = table[h];
+        table[h] = (pos + 1) as u32;
+        if prev_plus1 != 0 {
+            let cand = (prev_plus1 - 1) as usize;
+            let dist = pos - cand;
+            if dist <= MAX_OFFSET && read_u32_le(input, cand) == v {
+                let mlen = match_len_fast(input, cand, pos);
+                emit_sequence(&mut out, &input[anchor..pos], dist as u16, mlen);
+                pos += mlen;
+                anchor = pos;
+                miss = 0;
+                if pos >= 2 && pos - 2 <= limit {
+                    let tail_h = hash4(read_u32_le(input, pos - 2));
+                    table[tail_h] = (pos - 1) as u32;
+                }
+                continue;
+            }
+        }
+        miss += 1;
+        pos += 1 + (miss >> 6);
+    }
+    if anchor < n {
+        emit_literals_only(&mut out, &input[anchor..n]);
+    }
+    out
+}
+
+fn copy_match(out: &mut Vec<u8>, offset: usize, match_len: usize) -> Result<(), WireErr> {
+    let cur = out.len();
+    if offset == 0 || offset > cur {
+        return Err(wire_err(ERR_CORRUPT_LZ, "invalid LZ match distance"));
+    }
+    if offset == 1 {
+        let b = out[cur - 1];
+        out.resize(cur + match_len, b);
+    } else if offset >= match_len {
+        let start = cur - offset;
+        out.extend_from_within(start..start + match_len);
+    } else {
+        let start = cur - offset;
+        let mut rem = match_len;
+        let mut span = offset;
+        while rem > 0 {
+            let take = if rem < span { rem } else { span };
+            out.extend_from_within(start..start + take);
+            rem -= take;
+            span += take;
+        }
+    }
+    Ok(())
+}
+
+pub fn lz_decompress(encoded: &[u8], expected_len: usize) -> Result<Vec<u8>, WireErr> {
+    if encoded.is_empty() {
+        return if expected_len == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(wire_err(ERR_TRUNCATED, "empty LZ stream for non-zero length"))
+        };
+    }
+    let init_cap = encoded.len().saturating_mul(4).min(expected_len);
+    let mut out = Vec::with_capacity(init_cap);
+    let mut pos = 0usize;
+    let enc_len = encoded.len();
+    while pos < enc_len {
+        let token = encoded[pos];
+        pos += 1;
+        let lit_nib = usize::from(token >> 4);
+        let mat_nib = usize::from(token & 0x0F);
+        if lit_nib == 0 && mat_nib == 0 {
+            return Err(wire_err(ERR_CORRUPT_LZ, "zero-progress LZ token"));
+        }
+        let budget = expected_len.saturating_sub(out.len());
+        let mut lit_len = lit_nib;
+        if lit_nib == 15 {
+            let max_extra = budget.checked_sub(15).ok_or_else(|| {
+                wire_err(ERR_LEN_MISMATCH, "LZ literal length exceeds expected")
+            })?;
+            lit_len = 15 + read_var_len(encoded, &mut pos, max_extra)?;
+        }
+        if lit_len > budget || enc_len - pos < lit_len {
+            return Err(wire_err(ERR_TRUNCATED, "truncated or oversized LZ literals"));
+        }
+        out.extend_from_slice(&encoded[pos..pos + lit_len]);
+        pos += lit_len;
+        if mat_nib == 0 {
+            continue;
+        }
+        if enc_len - pos < 2 {
+            return Err(wire_err(ERR_TRUNCATED, "truncated LZ match offset"));
+        }
+        let offset = usize::from(u16::from_le_bytes([encoded[pos], encoded[pos + 1]]));
+        pos += 2;
+        let match_budget = expected_len.saturating_sub(out.len());
+        let mut match_len = MIN_MATCH + mat_nib - 1;
+        if mat_nib == 15 {
+            let max_extra = match_budget.checked_sub(match_len).ok_or_else(|| {
+                wire_err(ERR_LEN_MISMATCH, "LZ match length exceeds expected")
+            })?;
+            match_len += read_var_len(encoded, &mut pos, max_extra)?;
+        }
+        if match_len > match_budget {
+            return Err(wire_err(ERR_LEN_MISMATCH, "LZ match exceeds expected"));
+        }
+        copy_match(&mut out, offset, match_len)?;
+    }
+    if out.len() != expected_len {
+        return Err(wire_err(ERR_LEN_MISMATCH, "LZ decoded length mismatch"));
+    }
+    Ok(out)
+}
+
+pub fn pack_frame(frame: &WireFrame) -> Vec<u8> {
+    let payload_len = frame.payload.len();
+    let mut out = Vec::with_capacity(MIN_FRAME_LEN + payload_len);
+    let mut flags = frame.filter as u8;
+    if frame.uses_lz {
+        flags |= FLAG_USES_LZ;
+    }
+    if frame.uses_rans {
+        flags |= FLAG_USES_RANS;
+    }
+    out.extend_from_slice(&ZR_MAGIC);
+    out.push(flags);
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&frame.orig_len.to_le_bytes());
+    out.extend_from_slice(&(payload_len as u32).to_le_bytes());
+    out.extend_from_slice(&frame.checksum.to_le_bytes());
+    out.extend_from_slice(&frame.payload);
+    let crc = crc32_ieee(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+pub fn unpack_frame(bytes: &[u8]) -> Result<WireFrame, WireErr> {
+    if bytes.len() < MIN_FRAME_LEN {
+        return Err(wire_err(ERR_TRUNCATED, "frame shorter than minimum header"));
+    }
+    if bytes[0..4] != ZR_MAGIC {
+        return Err(wire_err(ERR_BAD_MAGIC, "invalid ZR01 magic"));
+    }
+    let flags = bytes[4];
+    if (flags & FLAG_RESERVED_MASK) != 0 {
+        return Err(wire_err(ERR_BAD_FLAGS, "non-zero reserved flag bits"));
+    }
+    if bytes[5] != 0 || bytes[6] != 0 || bytes[7] != 0 {
+        return Err(wire_err(ERR_BAD_RESERVED, "non-zero reserved header bytes"));
+    }
+    let filter = FilterKind::from_u8(flags & 0x03)?;
+    let uses_lz = (flags & FLAG_USES_LZ) != 0;
+    let uses_rans = (flags & FLAG_USES_RANS) != 0;
+    let orig_len = read_u32_le(bytes, 8);
+    let payload_len = read_u32_le(bytes, 12) as usize;
+    let checksum = read_u64_le(bytes, 16);
+    let expected_total = MIN_FRAME_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| wire_err(ERR_LEN_MISMATCH, "payload length overflow"))?;
+    if bytes.len() < expected_total {
+        return Err(wire_err(ERR_TRUNCATED, "truncated frame payload or trailer"));
+    }
+    if bytes.len() > expected_total {
+        return Err(wire_err(ERR_TRAILING, "unexpected trailing bytes after frame"));
+    }
+    let body_end = HEADER_LEN + payload_len;
+    let stored_crc = read_u32_le(bytes, body_end);
+    let computed_crc = crc32_ieee(&bytes[..body_end]);
+    if stored_crc != computed_crc {
+        return Err(wire_err(ERR_BAD_CRC, "frame CRC32 mismatch"));
+    }
+    Ok(WireFrame {
+        filter,
+        uses_lz,
+        uses_rans,
+        orig_len,
+        checksum,
+        payload: bytes[HEADER_LEN..body_end].to_vec(),
+    })
+}

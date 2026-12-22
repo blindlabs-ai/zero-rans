@@ -3,5 +3,37 @@
 version = 3
 
 [[package]]
+name = "bwt_stride_rt"
+version = "0.2.1"
+
+[[package]]
+name = "lz_wire_rt"
+version = "0.2.1"
+
+[[package]]
+name = "o1_rans_rt"
+version = "0.2.1"
+
+[[package]]
+name = "rans8_rt"
+version = "0.2.1"
+
+[[package]]
+name = "socket_lz2d_rt"
+version = "0.2.1"
+
+[[package]]
+name = "video_res_rt"
+version = "0.2.1"
+
+[[package]]
 name = "zero-rans"
-version = "0.1.0"
+version = "0.2.1"
+dependencies = [
+ "bwt_stride_rt",
+ "lz_wire_rt",
+ "o1_rans_rt",
+ "rans8_rt",
+ "socket_lz2d_rt",
+ "video_res_rt",
+]

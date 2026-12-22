@@ -1,0 +1,13 @@
+# Copyright 2026 BlindLabs
+[package]
+name = "video_res_rt"
+version = "0.2.1"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Vendored zero-rans-rattle spatial/temporal lossless video residual codec (Rattle #![dialect(Rust)])"
+
+[lib]
+name = "video_res_rt"
+path = "src/lib.rt"
+
+[dependencies]

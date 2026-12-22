@@ -1,0 +1,288 @@
+#![dialect(Rust)]
+// Copyright 2026 BlindLabs
+
+//! BlindLabs `zero-rans-rattle` video residual codec.
+//!
+//! Spatial predictors (`Left`, `Up`, `Paeth`) and temporal frame delta (`TemporalPrev`)
+//! with lossless wrapping `u8` pixel residuals (`1` byte/pixel, bit-identical to
+//! `zero-rans::socket_kernels::paeth_pred_u8` and `socket_lz2d::encode_causal_2d_grad_frame`),
+//! plus bijective `i16 <-> u16` zigzag coding for signed coefficient/motion residuals.
+//!
+//! Dialect: `#![dialect(Rust)]` on line 1 for strict 1-line-diff dual compilation
+//! with `rustc --edition=2021` and `--edition=2024 -O -D warnings`.
+//! Pure `std.*` AnTT proofs live in `specs/VideoRes.antt` and `proofs/VideoRes.antt`.
+//! Zero `unsafe` blocks, zero `.clamp(`, strictly under 40 KiB.
+
+pub const ERR_ZERO_DIM: u32 = 1;
+pub const ERR_DIM_OVERFLOW: u32 = 2;
+pub const ERR_LEN_MISMATCH: u32 = 3;
+pub const ERR_MISSING_PREV: u32 = 4;
+pub const ERR_PREV_LEN_MISMATCH: u32 = 5;
+pub const ERR_BAD_PREDICTOR: u32 = 6;
+
+/// Typed error returned by `video_res` operations on invalid dimensions or missing reference frames.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoErr {
+    pub code: u32,
+    pub msg: String,
+}
+
+fn video_err(code: u32, msg: &str) -> VideoErr {
+    VideoErr {
+        code,
+        msg: msg.to_owned(),
+    }
+}
+
+/// Spatial and temporal pixel predictor modes for 8-bit single-plane video frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Predictor {
+    Left = 0,
+    Up = 1,
+    Paeth = 2,
+    TemporalPrev = 3,
+}
+
+impl Predictor {
+    /// Decodes a 2-bit wire tag into a `Predictor`, failing closed on unknown tags.
+    pub fn from_u8(tag: u8) -> Result<Self, VideoErr> {
+        match tag {
+            0 => Ok(Predictor::Left),
+            1 => Ok(Predictor::Up),
+            2 => Ok(Predictor::Paeth),
+            3 => Ok(Predictor::TemporalPrev),
+            _ => Err(video_err(ERR_BAD_PREDICTOR, "unknown video predictor tag")),
+        }
+    }
+}
+
+/// Scalar Paeth predictor bit-identical to `zero-rans::socket_kernels::paeth_pred_u8`.
+///
+/// Given left neighbor `a` (W), upper neighbor `b` (N), and upper-left neighbor `c` (NW):
+/// `d_n = b - c`, `d_w = a - c`, `p_a = |d_n|`, `p_b = |d_w|`, `p_c = |d_w + d_n|`.
+/// Tie-break order matches PNG/AV1: `a` if `p_a <= p_b && p_a <= p_c`, else `b` if `p_b <= p_c`, else `c`.
+///
+/// Overflow-free over `u8`: `d_n, d_w in [-255, 255]`, `d_w + d_n in [-510, 510]`.
+#[inline]
+pub fn paeth_predict(a: u8, b: u8, c: u8) -> u8 {
+    let d_n = (b as i32) - (c as i32);
+    let d_w = (a as i32) - (c as i32);
+    let pa = if d_n < 0 { -d_n } else { d_n };
+    let pb = if d_w < 0 { -d_w } else { d_w };
+    let d_c = d_w + d_n;
+    let pc = if d_c < 0 { -d_c } else { d_c };
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// Bijective zigzag encoder mapping signed `i16` to unsigned `u16` (`0 -> 0, -1 -> 1, 1 -> 2, ...`).
+///
+/// Total and panic-free over the entire `i16` domain including `i16::MIN` (`-32768 -> 65535`).
+#[inline]
+pub fn zigzag_encode_i16(v: i16) -> u16 {
+    let shifted = (v as u16).wrapping_shl(1);
+    let sign = (v >> 15) as u16;
+    shifted ^ sign
+}
+
+/// Exact inverse of `zigzag_encode_i16` mapping unsigned `u16` back to signed `i16`.
+///
+/// Total and panic-free over the entire `u16` domain including `u16::MAX` (`65535 -> -32768`).
+#[inline]
+pub fn zigzag_decode_u16(z: u16) -> i16 {
+    let half = z >> 1;
+    let mask = 0u16.wrapping_sub(z & 1);
+    (half ^ mask) as i16
+}
+
+/// Computes `expected_len = width * height` and verifies `data.len() == expected_len`.
+///
+/// Fails closed if `width == 0`, `height == 0`, `width * height` overflows `usize`,
+/// or `data.len() != expected_len`. For `Predictor::TemporalPrev`, also requires
+/// `prev == Some(p)` with `p.len() == expected_len`.
+fn validate_frame<'a>(
+    data: &[u8],
+    prev: Option<&'a [u8]>,
+    width: usize,
+    height: usize,
+    pred: Predictor,
+) -> Result<(usize, Option<&'a [u8]>), VideoErr> {
+    if width == 0 || height == 0 {
+        return Err(video_err(ERR_ZERO_DIM, "frame width and height must be non-zero"));
+    }
+    let expected = width
+        .checked_mul(height)
+        .ok_or_else(|| video_err(ERR_DIM_OVERFLOW, "width * height overflows usize"))?;
+    if data.len() != expected {
+        return Err(video_err(
+            ERR_LEN_MISMATCH,
+            "frame buffer length does not equal width * height",
+        ));
+    }
+    if pred == Predictor::TemporalPrev {
+        match prev {
+            None => Err(video_err(
+                ERR_MISSING_PREV,
+                "TemporalPrev predictor requires a previous reference frame",
+            )),
+            Some(p) => {
+                if p.len() != expected {
+                    Err(video_err(
+                        ERR_PREV_LEN_MISMATCH,
+                        "previous frame length does not equal width * height",
+                    ))
+                } else {
+                    Ok((expected, Some(p)))
+                }
+            }
+        }
+    } else {
+        Ok((expected, None))
+    }
+}
+
+/// Encodes an 8-bit `width x height` frame into a lossless `width * height`-byte residual plane.
+///
+/// Each pixel stores `frame[idx].wrapping_sub(predicted)`.
+/// For spatial predictors (`Left`, `Up`, `Paeth`), out-of-frame neighbors default to `0`
+/// and `prev` is ignored. For `TemporalPrev`, `prev` must be `Some(p)` with `p.len() == width * height`.
+pub fn encode_frame_residual(
+    frame: &[u8],
+    prev: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    pred: Predictor,
+) -> Result<Vec<u8>, VideoErr> {
+    let (expected, prev_ref) = validate_frame(frame, prev, width, height, pred)?;
+    let mut out = vec![0u8; expected];
+    match pred {
+        Predictor::Left => {
+            for y in 0..height {
+                let row = y * width;
+                out[row] = frame[row];
+                for x in 1..width {
+                    let idx = row + x;
+                    out[idx] = frame[idx].wrapping_sub(frame[idx - 1]);
+                }
+            }
+        }
+        Predictor::Up => {
+            out[..width].copy_from_slice(&frame[..width]);
+            for y in 1..height {
+                let row = y * width;
+                let prev_row = row - width;
+                for x in 0..width {
+                    out[row + x] = frame[row + x].wrapping_sub(frame[prev_row + x]);
+                }
+            }
+        }
+        Predictor::Paeth => {
+            // Row 0: b = 0, c = 0 -> paeth_predict(a, 0, 0) == a.
+            out[0] = frame[0];
+            for x in 1..width {
+                out[x] = frame[x].wrapping_sub(paeth_predict(frame[x - 1], 0, 0));
+            }
+            for y in 1..height {
+                let row = y * width;
+                let prev_row = row - width;
+                // Column 0: a = 0, c = 0 -> paeth_predict(0, b, 0) == b.
+                out[row] = frame[row].wrapping_sub(paeth_predict(0, frame[prev_row], 0));
+                for x in 1..width {
+                    let idx = row + x;
+                    let a = frame[idx - 1];
+                    let b = frame[prev_row + x];
+                    let c = frame[prev_row + x - 1];
+                    out[idx] = frame[idx].wrapping_sub(paeth_predict(a, b, c));
+                }
+            }
+        }
+        Predictor::TemporalPrev => {
+            let p = prev_ref.ok_or_else(|| {
+                video_err(
+                    ERR_MISSING_PREV,
+                    "TemporalPrev predictor requires a previous reference frame",
+                )
+            })?;
+            for i in 0..expected {
+                out[i] = frame[i].wrapping_sub(p[i]);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Exact inverse of `encode_frame_residual`.
+///
+/// Reconstructs the 8-bit `width x height` frame causally via `residual[idx].wrapping_add(predicted)`.
+/// Fails closed with the same dimension and reference-frame checks as `encode_frame_residual`.
+pub fn decode_frame_residual(
+    residual: &[u8],
+    prev: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    pred: Predictor,
+) -> Result<Vec<u8>, VideoErr> {
+    let (expected, prev_ref) = validate_frame(residual, prev, width, height, pred)?;
+    let mut out = vec![0u8; expected];
+    match pred {
+        Predictor::Left => {
+            for y in 0..height {
+                let row = y * width;
+                let mut acc = residual[row];
+                out[row] = acc;
+                for x in 1..width {
+                    let idx = row + x;
+                    acc = acc.wrapping_add(residual[idx]);
+                    out[idx] = acc;
+                }
+            }
+        }
+        Predictor::Up => {
+            out[..width].copy_from_slice(&residual[..width]);
+            for y in 1..height {
+                let row = y * width;
+                let prev_row = row - width;
+                for x in 0..width {
+                    out[row + x] = residual[row + x].wrapping_add(out[prev_row + x]);
+                }
+            }
+        }
+        Predictor::Paeth => {
+            out[0] = residual[0];
+            for x in 1..width {
+                let p = paeth_predict(out[x - 1], 0, 0);
+                out[x] = residual[x].wrapping_add(p);
+            }
+            for y in 1..height {
+                let row = y * width;
+                let prev_row = row - width;
+                let p0 = paeth_predict(0, out[prev_row], 0);
+                out[row] = residual[row].wrapping_add(p0);
+                for x in 1..width {
+                    let idx = row + x;
+                    let a = out[idx - 1];
+                    let b = out[prev_row + x];
+                    let c = out[prev_row + x - 1];
+                    out[idx] = residual[idx].wrapping_add(paeth_predict(a, b, c));
+                }
+            }
+        }
+        Predictor::TemporalPrev => {
+            let p = prev_ref.ok_or_else(|| {
+                video_err(
+                    ERR_MISSING_PREV,
+                    "TemporalPrev predictor requires a previous reference frame",
+                )
+            })?;
+            for i in 0..expected {
+                out[i] = residual[i].wrapping_add(p[i]);
+            }
+        }
+    }
+    Ok(out)
+}

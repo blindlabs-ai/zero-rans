@@ -1,0 +1,13 @@
+# Copyright 2026 BlindLabs
+[package]
+name = "lz_wire_rt"
+version = "0.2.1"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Vendored zero-rans-rattle byte filters, LZ77 coder, and ZR01 wire container (Rattle #![dialect(Rust)])"
+
+[lib]
+name = "lz_wire_rt"
+path = "src/lib.rt"
+
+[dependencies]

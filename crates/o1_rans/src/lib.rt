@@ -1,0 +1,1284 @@
+#![dialect(Rust)]
+// Copyright 2026 BlindLabs
+
+//! Order-1 context 12-bit rANS (`o1_rans`) and non-commutative Order-2
+//! adaptive nibble context coder (`nc_nibble`).
+//!
+//! Carrier invariant (exact u32 state, u64 renorm threshold):
+//! - `RANS_PROB_BITS = 12`, `RANS_PROB_SCALE = 4096`
+//! - `RANS_L = 1 << 23`, `RANS_UPPER = 1 << 31`
+//! - Byte renormalization (`b = 256`): for every `freq in [1, 4096]`,
+//!   `x_max = ((RANS_L as u64 >> 12) << 8) * freq as u64` lies in
+//!   `[2^19, 2^31]`, post-renorm state lies in `[2^11 * freq, 2^19 * freq)`,
+//!   and every encoded state lies strictly in `[2^23, 2^31)`.
+//! - Granlund-Montgomery reciprocal: `log_ceil = ceil(log2(f))`,
+//!   `rs = 31 + log_ceil`, `rcp = ceil(2^rs / f)` fits strictly in `u32`
+//!   and yields exact `q = floor(x / f)` for all `x < 2^19 * f`.
+
+use std::sync::OnceLock;
+
+pub const RANS_PROB_BITS: u32 = 12;
+pub const RANS_PROB_SCALE: u32 = 4096;
+pub const RANS_L: u32 = 1 << 23;
+
+const RANS_MASK: u32 = RANS_PROB_SCALE - 1;
+const RANS_UPPER: u32 = 1 << 31;
+const X_MAX_BASE: u64 = ((RANS_L as u64) >> RANS_PROB_BITS) << 8;
+
+const MAGIC_O1: [u8; 4] = [b'Z', b'O', b'1', 1];
+const MAGIC_NC: [u8; 4] = [b'Z', b'N', b'C', 1];
+
+const TAG_DENSE: u8 = 0xE0;
+const TAG_RLE: u8 = 0xF0;
+const TAG_RAW: u8 = 0xF1;
+const TAG_NC: u8 = 0x00;
+
+const MODE_HI_NIB: u8 = 0;
+const MODE_LO_NIB: u8 = 1;
+const MODE_TOP_K: u8 = 2;
+const MODE_O0: u8 = 3;
+
+const O1_MAX_CTXS: usize = 16;
+const O2_HI_SLOTS: usize = 2048;
+const O2_HI_MASK: usize = O2_HI_SLOTS - 1;
+const O2_LO_SLOTS: usize = 4096;
+const O2_LO_MASK: usize = O2_LO_SLOTS - 1;
+const NC_TAG_EMPTY: u32 = u32::MAX;
+
+const CDF16_INIT: [u16; 16] = [
+    256, 512, 768, 1024, 1280, 1536, 1792, 2048, 2304, 2560, 2816, 3072, 3328, 3584, 3840, 4096,
+];
+const ADAPT_SB_4: [i16; 2] = [2, 15];
+const ADAPT_SB_5: [i16; 2] = [1, 31];
+
+/// Typed error returned by `o1_rans` and `nc_nibble` encoders and decoders.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct O1Err {
+    pub code: u32,
+    pub msg: String,
+}
+
+#[derive(Clone, Copy, Default)]
+struct EncSym {
+    freq: u32,
+    cum: u32,
+    x_max: u64,
+    rcp: u64,
+    rcp_shift: u32,
+}
+
+struct BitIo<'a> {
+    out: Option<&'a mut Vec<u8>>,
+    src: &'a [u8],
+    pos: usize,
+    acc: u64,
+    bits: u32,
+}
+
+impl<'a> BitIo<'a> {
+    fn put(&mut self, val: u32, width: u32) {
+        self.acc |= (val as u64) << self.bits;
+        self.bits += width;
+        if let Some(dst) = self.out.as_deref_mut() {
+            while self.bits >= 8 {
+                dst.push(self.acc as u8);
+                self.acc >>= 8;
+                self.bits -= 8;
+            }
+        }
+    }
+
+    fn finish(self) {
+        if self.bits > 0 {
+            if let Some(dst) = self.out {
+                dst.push(self.acc as u8);
+            }
+        }
+    }
+
+    fn get(&mut self, width: u32) -> Result<u32, O1Err> {
+        while self.bits < width {
+            let byte = *self
+                .src
+                .get(self.pos)
+                .ok_or_else(|| make_err(6, "truncated frequency table bits"))?;
+            self.acc |= (byte as u64) << self.bits;
+            self.pos += 1;
+            self.bits += 8;
+        }
+        let mask = (1u64 << width) - 1;
+        let val = (self.acc & mask) as u32;
+        self.acc >>= width;
+        self.bits -= width;
+        Ok(val)
+    }
+}
+
+fn make_err(code: u32, msg: &str) -> O1Err {
+    O1Err {
+        code,
+        msg: msg.to_string(),
+    }
+}
+
+fn gm_rcp(f: u32) -> (u32, u32) {
+    let log_ceil = if f <= 1 { 0 } else { (f - 1).ilog2() + 1 };
+    let rs = 31 + log_ceil;
+    let rcp = ((1u64 << rs).div_ceil(f as u64)) as u32;
+    (rcp, rs)
+}
+
+fn recip12_table() -> &'static [u32; 4096] {
+    static TBL: OnceLock<Box<[u32; 4096]>> = OnceLock::new();
+    TBL.get_or_init(|| {
+        let mut arr = Box::new([0u32; 4096]);
+        for f in 1..4096usize {
+            arr[f] = gm_rcp(f as u32).0;
+        }
+        arr
+    })
+}
+
+fn encode_varint(mut val: usize, out: &mut Vec<u8>) {
+    while val >= 0x80 {
+        out.push(((val & 0x7F) as u8) | 0x80);
+        val >>= 7;
+    }
+    out.push(val as u8);
+}
+
+fn decode_varint(wire: &[u8], pos: &mut usize) -> Result<usize, O1Err> {
+    let slice = wire
+        .get(*pos..)
+        .ok_or_else(|| make_err(6, "truncated varint"))?;
+    let max_bytes = (usize::BITS / 7 + 1) as usize;
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    for (idx, &byte) in slice.iter().take(max_bytes).enumerate() {
+        let low = (byte & 0x7F) as usize;
+        let shifted = low
+            .checked_shl(shift)
+            .ok_or_else(|| make_err(3, "varint shift overflow"))?;
+        if shift >= usize::BITS || (shifted >> shift) != low {
+            return Err(make_err(3, "varint overflow"));
+        }
+        val |= shifted;
+        if (byte & 0x80) == 0 {
+            *pos += idx + 1;
+            return Ok(val);
+        }
+        shift += 7;
+    }
+    Err(make_err(3, "unterminated varint"))
+}
+
+fn normalize_counts(counts: &[u32; 256]) -> Result<[u16; 256], O1Err> {
+    let total: u64 = counts.iter().map(|&c| c as u64).sum();
+    if total == 0 {
+        return Err(make_err(1, "empty context counts"));
+    }
+    let shift = 70 + total.ilog2();
+    let total_u128 = total as u128;
+    let rcp = ((1u128 << shift) + total_u128 - 1) / total_u128;
+    let half = (total >> 1) as u128;
+    let mut freq = [0u16; 256];
+    let mut sum = 0u32;
+    let mut max_sym = 0usize;
+    let mut max_count = 0u32;
+
+    for s in 0..256usize {
+        let c = counts[s];
+        if c == 0 {
+            continue;
+        }
+        if c > max_count {
+            max_count = c;
+            max_sym = s;
+        }
+        let scaled = (((c as u128) * (RANS_PROB_SCALE as u128) + half) * rcp) >> shift;
+        let f = if scaled == 0 { 1u16 } else { scaled as u16 };
+        freq[s] = f;
+        sum += f as u32;
+    }
+
+    while sum > RANS_PROB_SCALE {
+        let mut best = 0usize;
+        let mut best_f = 1u16;
+        for (s, &fv) in freq.iter().enumerate() {
+            if fv > best_f {
+                best_f = fv;
+                best = s;
+            }
+        }
+        if best_f <= 1 {
+            return Err(make_err(9, "cannot normalize counts to 4096"));
+        }
+        let excess = (sum - RANS_PROB_SCALE) as u16;
+        let avail = best_f - 1;
+        let step = if excess < avail { excess } else { avail };
+        freq[best] -= step;
+        sum -= step as u32;
+    }
+
+    if sum < RANS_PROB_SCALE {
+        freq[max_sym] += (RANS_PROB_SCALE - sum) as u16;
+    }
+    Ok(freq)
+}
+
+fn build_enc_from_freq(freq: &[u16; 256]) -> Result<[EncSym; 256], O1Err> {
+    let mut enc = [EncSym::default(); 256];
+    let mut cum = 0u32;
+    for s in 0..256usize {
+        let f = freq[s] as u32;
+        if f == 0 {
+            continue;
+        }
+        if cum + f > RANS_PROB_SCALE {
+            return Err(make_err(4, "frequency sum exceeds 4096"));
+        }
+        let (rcp, rs) = gm_rcp(f);
+        enc[s] = EncSym {
+            freq: f,
+            cum,
+            x_max: X_MAX_BASE * (f as u64),
+            rcp: rcp as u64,
+            rcp_shift: rs,
+        };
+        cum += f;
+    }
+    if cum != RANS_PROB_SCALE {
+        return Err(make_err(4, "frequency sum does not equal 4096"));
+    }
+    Ok(enc)
+}
+
+fn fill_decode_lut(freq: &[u16; 256], lut: &mut [u32; 4096]) -> Result<(), O1Err> {
+    let mut cum = 0usize;
+    for (s, &fv) in freq.iter().enumerate() {
+        let f = fv as usize;
+        if f == 0 {
+            continue;
+        }
+        if cum + f > RANS_PROB_SCALE as usize {
+            return Err(make_err(4, "decode LUT frequency sum exceeds 4096"));
+        }
+        let base = (s as u32) | (((f as u32) - 1) << 20);
+        for off in 0..f {
+            lut[cum + off] = base | ((off as u32) << 8);
+        }
+        cum += f;
+    }
+    if cum != RANS_PROB_SCALE as usize {
+        return Err(make_err(4, "decode LUT frequency sum does not equal 4096"));
+    }
+    Ok(())
+}
+
+fn write_freq_table(freq: &[u16; 256], out: &mut Vec<u8>) {
+    let mut syms = [0u8; 256];
+    let mut u_cnt = 0usize;
+    let mut max_f = 0u16;
+    for (s, &f) in freq.iter().enumerate() {
+        if f > 0 {
+            syms[u_cnt] = s as u8;
+            u_cnt += 1;
+            if f > max_f {
+                max_f = f;
+            }
+        }
+    }
+    if u_cnt <= 32 {
+        let (code, width) = match max_f {
+            0..=64 => (0u8, 6u32),
+            65..=256 => (1u8, 8u32),
+            257..=1024 => (2u8, 10u32),
+            _ => (3u8, 12u32),
+        };
+        out.push((code << 5) | ((u_cnt as u8) - 1));
+        out.extend_from_slice(&syms[..u_cnt]);
+        let mut bw = BitIo {
+            out: Some(out),
+            src: &[],
+            pos: 0,
+            acc: 0,
+            bits: 0,
+        };
+        for &s in &syms[..u_cnt - 1] {
+            bw.put((freq[s as usize] - 1) as u32, width);
+        }
+        bw.finish();
+    } else {
+        out.push(TAG_DENSE);
+        let mut bitmap = [0u8; 32];
+        for &s in &syms[..u_cnt] {
+            bitmap[(s >> 3) as usize] |= 1u8 << (s & 7);
+        }
+        out.extend_from_slice(&bitmap);
+        for &s in &syms[..u_cnt - 1] {
+            encode_varint((freq[s as usize] - 1) as usize, out);
+        }
+    }
+}
+
+fn read_freq_table(wire: &[u8], pos: &mut usize) -> Result<[u16; 256], O1Err> {
+    let tag = *wire
+        .get(*pos)
+        .ok_or_else(|| make_err(6, "missing frequency table tag"))?;
+    *pos += 1;
+    let mode = tag >> 5;
+    let mut freq = [0u16; 256];
+    let mut syms_buf = [0u8; 256];
+    let mut u_cnt = 0usize;
+    let width = if mode < 4 {
+        [6u32, 8, 10, 12][mode as usize]
+    } else {
+        0
+    };
+
+    if mode < 4 {
+        u_cnt = ((tag & 31) as usize) + 1;
+        let end = pos
+            .checked_add(u_cnt)
+            .ok_or_else(|| make_err(4, "sparse table length overflow"))?;
+        let syms = wire
+            .get(*pos..end)
+            .ok_or_else(|| make_err(6, "truncated sparse symbol list"))?;
+        *pos = end;
+        for i in 1..u_cnt {
+            if syms[i] <= syms[i - 1] {
+                return Err(make_err(4, "unsorted sparse symbol list"));
+            }
+        }
+        syms_buf[..u_cnt].copy_from_slice(syms);
+    } else if tag == TAG_DENSE {
+        let end = pos
+            .checked_add(32)
+            .ok_or_else(|| make_err(4, "dense bitmap length overflow"))?;
+        let bm = wire
+            .get(*pos..end)
+            .ok_or_else(|| make_err(6, "truncated dense bitmap"))?;
+        *pos = end;
+        for i in 0..256usize {
+            if (bm[i >> 3] & (1u8 << (i & 7))) != 0 {
+                syms_buf[u_cnt] = i as u8;
+                u_cnt += 1;
+            }
+        }
+        if u_cnt < 2 {
+            return Err(make_err(4, "dense table has fewer than 2 symbols"));
+        }
+    } else {
+        return Err(make_err(4, "unknown frequency table tag"));
+    }
+
+    let mut sum = 0u32;
+    if width > 0 {
+        let mut br = BitIo {
+            out: None,
+            src: wire,
+            pos: *pos,
+            acc: 0,
+            bits: 0,
+        };
+        for &s in &syms_buf[..u_cnt - 1] {
+            let f = br.get(width)? + 1;
+            sum = sum
+                .checked_add(f)
+                .ok_or_else(|| make_err(4, "frequency sum overflow"))?;
+            if sum >= RANS_PROB_SCALE {
+                return Err(make_err(4, "sparse frequency sum reaches 4096 early"));
+            }
+            freq[s as usize] = f as u16;
+        }
+        if br.acc != 0 {
+            return Err(make_err(4, "nonzero padding bits in sparse table"));
+        }
+        *pos = br.pos;
+    } else {
+        for &s in &syms_buf[..u_cnt - 1] {
+            let raw = decode_varint(wire, pos)?;
+            let f_usize = raw
+                .checked_add(1)
+                .ok_or_else(|| make_err(4, "dense frequency overflow"))?;
+            if f_usize >= RANS_PROB_SCALE as usize {
+                return Err(make_err(4, "dense frequency out of range"));
+            }
+            let f = f_usize as u32;
+            sum = sum
+                .checked_add(f)
+                .ok_or_else(|| make_err(4, "frequency sum overflow"))?;
+            if sum >= RANS_PROB_SCALE {
+                return Err(make_err(4, "dense frequency sum reaches 4096 early"));
+            }
+            freq[s as usize] = f as u16;
+        }
+    }
+
+    let last_f = RANS_PROB_SCALE - sum;
+    if last_f == 0 {
+        return Err(make_err(4, "final symbol has zero frequency"));
+    }
+    freq[syms_buf[u_cnt - 1] as usize] = last_f as u16;
+    Ok(freq)
+}
+
+fn renorm_enc_byte(mut state: u32, x_max: u64, rev: &mut Vec<u8>) -> u32 {
+    if (state as u64) >= x_max {
+        rev.push(state as u8);
+        state >>= 8;
+        if (state as u64) >= x_max {
+            rev.push(state as u8);
+            state >>= 8;
+        }
+    }
+    state
+}
+
+fn enc_update(x: u32, sym: &EncSym) -> u32 {
+    let q = ((x as u64).wrapping_mul(sym.rcp) >> sym.rcp_shift) as u32;
+    let rem = x - q * sym.freq;
+    (q << RANS_PROB_BITS) + rem + sym.cum
+}
+
+fn enc_update_q12(x: u32, cum: u32, freq: u32, rcp_tbl: &[u32; 4096]) -> u32 {
+    let q = if freq == 4096 {
+        x >> 12
+    } else {
+        let log_ceil = if freq <= 1 {
+            0
+        } else {
+            (freq - 1).ilog2() + 1
+        };
+        let rs = 31 + log_ceil;
+        let rcp = rcp_tbl[freq as usize] as u64;
+        ((x as u64).wrapping_mul(rcp) >> rs) as u32
+    };
+    let rem = x - q * freq;
+    (q << RANS_PROB_BITS) + rem + cum
+}
+
+fn pack_state_and_stream(state: u32, rev_stream: &[u8], out: &mut Vec<u8>) {
+    out.push(state as u8);
+    out.push((state >> 8) as u8);
+    out.push((state >> 16) as u8);
+    out.push((state >> 24) as u8);
+    encode_varint(rev_stream.len(), out);
+    let base = out.len();
+    out.resize(base + rev_stream.len(), 0);
+    for (dst, &b) in out[base..].iter_mut().zip(rev_stream.iter().rev()) {
+        *dst = b;
+    }
+}
+
+fn unpack_state_and_stream<'a>(
+    wire: &'a [u8],
+    pos: &mut usize,
+) -> Result<(u32, &'a [u8]), O1Err> {
+    let end = pos
+        .checked_add(4)
+        .ok_or_else(|| make_err(6, "state offset overflow"))?;
+    let sb = wire
+        .get(*pos..end)
+        .ok_or_else(|| make_err(6, "truncated rANS state"))?;
+    *pos = end;
+    let state = u32::from_le_bytes([sb[0], sb[1], sb[2], sb[3]]);
+    if state < RANS_L || state >= RANS_UPPER {
+        return Err(make_err(5, "rANS state out of [RANS_L, RANS_UPPER)"));
+    }
+    let slen = decode_varint(wire, pos)?;
+    let send = pos
+        .checked_add(slen)
+        .ok_or_else(|| make_err(6, "stream length overflow"))?;
+    let stream = wire
+        .get(*pos..send)
+        .ok_or_else(|| make_err(6, "truncated rANS stream"))?;
+    *pos = send;
+    Ok((state, stream))
+}
+
+fn dec_step_checked(
+    entry: u32,
+    state: &mut u32,
+    stream: &[u8],
+    spos: &mut usize,
+) -> Result<u8, O1Err> {
+    let freq = (entry >> 20) + 1;
+    let off = (entry >> 8) & RANS_MASK;
+    let mut next = freq * (*state >> RANS_PROB_BITS) + off;
+    if next < RANS_L {
+        let b0 = *stream
+            .get(*spos)
+            .ok_or_else(|| make_err(6, "stream underflow"))? as u32;
+        *spos += 1;
+        next = (next << 8) | b0;
+        if next < RANS_L {
+            let b1 = *stream
+                .get(*spos)
+                .ok_or_else(|| make_err(6, "stream underflow"))? as u32;
+            *spos += 1;
+            next = (next << 8) | b1;
+        }
+    }
+    *state = next;
+    Ok(entry as u8)
+}
+
+fn log2_q8(x: u32) -> u32 {
+    if x == 0 {
+        return 0;
+    }
+    let e = x.ilog2();
+    let mant = ((x as u64) << 8) >> e;
+    (e << 8) + ((mant - 256) as u32)
+}
+
+fn freq_table_header_bytes(freq: &[u16; 256]) -> usize {
+    let mut u_cnt = 0usize;
+    let mut max_f = 0u16;
+    for &f in freq {
+        if f > 0 {
+            u_cnt += 1;
+            if f > max_f {
+                max_f = f;
+            }
+        }
+    }
+    if u_cnt <= 32 {
+        let width = match max_f {
+            0..=64 => 6usize,
+            65..=256 => 8,
+            257..=1024 => 10,
+            _ => 12,
+        };
+        let bit_bytes = ((u_cnt - 1) * width).div_ceil(8);
+        1 + u_cnt + bit_bytes
+    } else {
+        let mut bytes = 1 + 32;
+        let mut left = u_cnt - 1;
+        for &f in freq {
+            if f > 0 && left > 0 {
+                let v = f - 1;
+                bytes += if v >= 128 { 2 } else { 1 };
+                left -= 1;
+            }
+        }
+        bytes
+    }
+}
+
+fn build_top_k_map(input: &[u8]) -> (Vec<u8>, [u8; 256]) {
+    let mut prev_counts = [0u32; 256];
+    let mut prev = 0u8;
+    for &b in input {
+        prev_counts[prev as usize] += 1;
+        prev = b;
+    }
+    let mut ranked: Vec<(u32, u8)> = prev_counts
+        .iter()
+        .enumerate()
+        .filter(|&(_, &c)| c > 0)
+        .map(|(s, &c)| (c, s as u8))
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let use_fb = ranked.len() > O1_MAX_CTXS - 1;
+    let k = if use_fb {
+        O1_MAX_CTXS - 1
+    } else {
+        ranked.len()
+    };
+    let mut map_bytes = Vec::with_capacity(k);
+    let mut lut = [if use_fb { k as u8 } else { 0u8 }; 256];
+    for (idx, &(_, byte)) in ranked.iter().take(k).enumerate() {
+        map_bytes.push(byte);
+        lut[byte as usize] = idx as u8;
+    }
+    (map_bytes, lut)
+}
+
+fn make_ctx_lut(mode: u8, map_bytes: &[u8]) -> Result<[u8; 256], O1Err> {
+    let mut lut = [0u8; 256];
+    match mode {
+        MODE_HI_NIB => {
+            for (b, slot) in lut.iter_mut().enumerate() {
+                *slot = (b >> 4) as u8;
+            }
+        }
+        MODE_LO_NIB => {
+            for (b, slot) in lut.iter_mut().enumerate() {
+                *slot = (b & 0x0F) as u8;
+            }
+        }
+        MODE_TOP_K => {
+            let k = map_bytes.len();
+            if k == 0 || k > O1_MAX_CTXS - 1 {
+                return Err(make_err(4, "invalid top-k context map size"));
+            }
+            lut.fill(k as u8);
+            let mut seen = [false; 256];
+            for (idx, &byte) in map_bytes.iter().enumerate() {
+                if seen[byte as usize] {
+                    return Err(make_err(4, "duplicate byte in top-k context map"));
+                }
+                seen[byte as usize] = true;
+                lut[byte as usize] = idx as u8;
+            }
+        }
+        MODE_O0 => {}
+        _ => return Err(make_err(4, "unknown o1 context mode")),
+    }
+    Ok(lut)
+}
+
+fn eval_o1_mode(
+    input: &[u8],
+    ctx_lut: &[u8; 256],
+    extra_hdr: usize,
+) -> Result<(u64, u16, Box<[[u16; 256]; O1_MAX_CTXS]>), O1Err> {
+    let mut counts = vec![[0u32; 256]; O1_MAX_CTXS];
+    let mut prev = 0u8;
+    for &b in input {
+        let ctx = ctx_lut[prev as usize] as usize;
+        counts[ctx][b as usize] += 1;
+        prev = b;
+    }
+    let mut freqs = Box::new([[0u16; 256]; O1_MAX_CTXS]);
+    let mut ctx_mask = 0u16;
+    let mut bits_q8 = 0u64;
+    let mut hdr_bytes = 3 + extra_hdr;
+    for ctx in 0..O1_MAX_CTXS {
+        let total: u64 = counts[ctx].iter().map(|&c| c as u64).sum();
+        if total == 0 {
+            continue;
+        }
+        ctx_mask |= 1u16 << ctx;
+        let f = normalize_counts(&counts[ctx])?;
+        hdr_bytes += freq_table_header_bytes(&f);
+        for s in 0..256usize {
+            let c = counts[ctx][s];
+            if c > 0 {
+                let fv = f[s] as u32;
+                let sym_cost = (12u32 << 8) - log2_q8(fv);
+                bits_q8 += (c as u64) * (sym_cost as u64);
+            }
+        }
+        freqs[ctx] = f;
+    }
+    let est_bytes = (bits_q8.div_ceil(8 * 256)) + (hdr_bytes as u64);
+    Ok((est_bytes, ctx_mask, freqs))
+}
+
+/// Encodes `input` using 16-context Order-1 12-bit rANS (`RANS_L = 1 << 23`).
+///
+/// Picks the lowest estimated-cost context mapping among previous-byte high
+/// nibble (`prev >> 4`), low nibble (`prev & 0x0F`), top-15 frequent previous
+/// bytes with fallback, or flat Order-0 fallback. Handles `N = 0, 1..` cleanly.
+pub fn o1_rans_encode(input: &[u8]) -> Result<Vec<u8>, O1Err> {
+    let mut out = Vec::with_capacity(input.len() + 64);
+    out.extend_from_slice(&MAGIC_O1);
+    encode_varint(input.len(), &mut out);
+    if input.is_empty() {
+        return Ok(out);
+    }
+
+    let first = input[0];
+    if input.iter().all(|&b| b == first) {
+        out.push(TAG_RLE);
+        out.push(first);
+        return Ok(out);
+    }
+
+    let payload_start = out.len();
+    if input.len() < 48 {
+        out.push(TAG_RAW);
+        out.extend_from_slice(input);
+        return Ok(out);
+    }
+
+    let (top_map, top_lut) = build_top_k_map(input);
+    let hi_lut = make_ctx_lut(MODE_HI_NIB, &[])?;
+    let lo_lut = make_ctx_lut(MODE_LO_NIB, &[])?;
+    let o0_lut = make_ctx_lut(MODE_O0, &[])?;
+
+    let c0 = eval_o1_mode(input, &hi_lut, 0)?;
+    let c1 = eval_o1_mode(input, &lo_lut, 0)?;
+    let c2 = eval_o1_mode(input, &top_lut, 1 + top_map.len())?;
+    let c3 = eval_o1_mode(input, &o0_lut, 0)?;
+
+    let mut best_mode = MODE_HI_NIB;
+    let mut best_score = c0.0;
+    let mut best_mask = c0.1;
+    let mut best_freqs = c0.2;
+    let mut best_lut = hi_lut;
+
+    if c1.0 < best_score {
+        best_mode = MODE_LO_NIB;
+        best_score = c1.0;
+        best_mask = c1.1;
+        best_freqs = c1.2;
+        best_lut = lo_lut;
+    }
+    if c2.0 < best_score {
+        best_mode = MODE_TOP_K;
+        best_score = c2.0;
+        best_mask = c2.1;
+        best_freqs = c2.2;
+        best_lut = top_lut;
+    }
+    if c3.0 < best_score {
+        best_mode = MODE_O0;
+        best_mask = c3.1;
+        best_freqs = c3.2;
+        best_lut = o0_lut;
+    }
+
+    out.push(best_mode);
+    if best_mode == MODE_TOP_K {
+        out.push(top_map.len() as u8);
+        out.extend_from_slice(&top_map);
+    }
+    out.extend_from_slice(&best_mask.to_le_bytes());
+
+    let mut enc_tables = vec![[EncSym::default(); 256]; O1_MAX_CTXS];
+    for ctx in 0..O1_MAX_CTXS {
+        if (best_mask & (1u16 << ctx)) != 0 {
+            write_freq_table(&best_freqs[ctx], &mut out);
+            enc_tables[ctx] = build_enc_from_freq(&best_freqs[ctx])?;
+        }
+    }
+
+    let mut state = RANS_L;
+    let mut rev_stream = Vec::with_capacity(input.len() + 32);
+    for i in (0..input.len()).rev() {
+        let prev = if i == 0 { 0u8 } else { input[i - 1] };
+        let ctx = best_lut[prev as usize] as usize;
+        let sym = &enc_tables[ctx][input[i] as usize];
+        let x = renorm_enc_byte(state, sym.x_max, &mut rev_stream);
+        state = enc_update(x, sym);
+    }
+    pack_state_and_stream(state, &rev_stream, &mut out);
+
+    if out.len() - payload_start >= 1 + input.len() {
+        out.truncate(payload_start);
+        out.push(TAG_RAW);
+        out.extend_from_slice(input);
+    }
+    Ok(out)
+}
+
+/// Decodes a byte frame produced by `o1_rans_encode`.
+///
+/// Fails closed with `O1Err` on invalid headers, corrupt tables, missing
+/// context entries, truncation, trailing bytes, or terminal state mismatch.
+pub fn o1_rans_decode(encoded: &[u8]) -> Result<Vec<u8>, O1Err> {
+    if encoded.len() < MAGIC_O1.len() || encoded[..4] != MAGIC_O1 {
+        return Err(make_err(2, "invalid o1_rans magic header"));
+    }
+    let mut pos = MAGIC_O1.len();
+    let orig_len = decode_varint(encoded, &mut pos)?;
+    if orig_len == 0 {
+        if pos != encoded.len() {
+            return Err(make_err(7, "unexpected trailing bytes after empty o1 frame"));
+        }
+        return Ok(Vec::new());
+    }
+
+    let tag = *encoded
+        .get(pos)
+        .ok_or_else(|| make_err(6, "missing o1 frame tag"))?;
+    if tag == TAG_RLE {
+        let sym_pos = pos
+            .checked_add(1)
+            .ok_or_else(|| make_err(6, "o1 RLE offset overflow"))?;
+        let end = pos
+            .checked_add(2)
+            .ok_or_else(|| make_err(6, "o1 RLE end overflow"))?;
+        let sym = *encoded
+            .get(sym_pos)
+            .ok_or_else(|| make_err(6, "truncated o1 RLE frame"))?;
+        if end != encoded.len() {
+            return Err(make_err(7, "trailing bytes after o1 RLE frame"));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(orig_len)
+            .map_err(|_| make_err(6, "o1 RLE output allocation failed"))?;
+        out.resize(orig_len, sym);
+        return Ok(out);
+    }
+    if tag == TAG_RAW {
+        let start = pos + 1;
+        let end = start
+            .checked_add(orig_len)
+            .ok_or_else(|| make_err(6, "o1 raw length overflow"))?;
+        let slice = encoded
+            .get(start..end)
+            .ok_or_else(|| make_err(6, "truncated o1 raw frame"))?;
+        if end != encoded.len() {
+            return Err(make_err(7, "trailing bytes after o1 raw frame"));
+        }
+        return Ok(slice.to_vec());
+    }
+
+    pos += 1;
+    let map_slice = if tag == MODE_TOP_K {
+        let k = *encoded
+            .get(pos)
+            .ok_or_else(|| make_err(6, "missing top-k map length"))? as usize;
+        pos += 1;
+        let mend = pos
+            .checked_add(k)
+            .ok_or_else(|| make_err(4, "top-k map length overflow"))?;
+        let s = encoded
+            .get(pos..mend)
+            .ok_or_else(|| make_err(6, "truncated top-k context map"))?;
+        pos = mend;
+        s
+    } else {
+        &[]
+    };
+    let ctx_lut = make_ctx_lut(tag, map_slice)?;
+
+    let mb_end = pos
+        .checked_add(2)
+        .ok_or_else(|| make_err(6, "o1 context mask offset overflow"))?;
+    let mb = encoded
+        .get(pos..mb_end)
+        .ok_or_else(|| make_err(6, "truncated o1 context mask"))?;
+    pos = mb_end;
+    let ctx_mask = u16::from_le_bytes([mb[0], mb[1]]);
+    if ctx_mask == 0 {
+        return Err(make_err(4, "empty o1 context mask"));
+    }
+
+    let mut luts: Vec<Option<Box<[u32; 4096]>>> = (0..O1_MAX_CTXS).map(|_| None).collect();
+    for (ctx, slot) in luts.iter_mut().enumerate() {
+        if (ctx_mask & (1u16 << ctx)) != 0 {
+            let freq = read_freq_table(encoded, &mut pos)?;
+            let mut tbl = Box::new([0u32; 4096]);
+            fill_decode_lut(&freq, &mut tbl)?;
+            *slot = Some(tbl);
+        }
+    }
+
+    let (mut state, stream) = unpack_state_and_stream(encoded, &mut pos)?;
+    if pos != encoded.len() {
+        return Err(make_err(7, "trailing bytes after o1 rANS stream"));
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| make_err(6, "o1 decode output allocation failed"))?;
+
+    let mut prev = 0u8;
+    let mut spos = 0usize;
+    for _ in 0..orig_len {
+        let ctx = ctx_lut[prev as usize] as usize;
+        let lut = luts[ctx]
+            .as_deref()
+            .ok_or_else(|| make_err(4, "referenced inactive o1 context"))?;
+        let entry = lut[(state & RANS_MASK) as usize];
+        let sym = dec_step_checked(entry, &mut state, stream, &mut spos)?;
+        out.push(sym);
+        prev = sym;
+    }
+
+    if spos != stream.len() || state != RANS_L {
+        return Err(make_err(8, "final o1 rANS state or stream cursor mismatch"));
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy)]
+struct NcSlot {
+    tag: u32,
+    cdf: [u16; 16],
+    seen: u8,
+}
+
+impl NcSlot {
+    fn empty() -> Self {
+        Self {
+            tag: NC_TAG_EMPTY,
+            cdf: CDF16_INIT,
+            seen: 0,
+        }
+    }
+}
+
+struct NcModel {
+    o0_hi: [u16; 16],
+    o0_lo: [[u16; 16]; 16],
+    o1_hi: Box<[[u16; 16]; 256]>,
+    o1_hi_seen: [u8; 256],
+    o1_lo: Box<[[u16; 16]]>,
+    o1_lo_seen: Box<[u8]>,
+    o2_hi: Vec<NcSlot>,
+    o2_lo: Vec<NcSlot>,
+    targets: [[i16; 16]; 16],
+}
+
+fn build_cdf16_targets() -> [[i16; 16]; 16] {
+    let mut t = [[0i16; 16]; 16];
+    for sym in 0..16usize {
+        for k in 0..16usize {
+            t[sym][k] = if k == 15 {
+                4096
+            } else if k < sym {
+                (k + 1) as i16
+            } else {
+                (4081 + k) as i16
+            };
+        }
+    }
+    t
+}
+
+fn adapt_cdf16(cdf: &mut [u16; 16], tgt: &[i16; 16], scale_bias: [i16; 2]) {
+    let scale = scale_bias[0];
+    let bias = scale_bias[1];
+    for k in 0..16usize {
+        let cur = (cdf[k] & 0x1FFF) as i16;
+        let diff = tgt[k].wrapping_sub(cur);
+        let adj = diff.wrapping_add(bias & !(diff >> 15));
+        let step = adj.wrapping_mul(scale) >> 5;
+        cdf[k] = cur.wrapping_add(step) as u16;
+    }
+}
+
+fn blend_half16(a: &[u16; 16], b: &[u16; 16], out: &mut [u16; 16]) {
+    for k in 0..16usize {
+        out[k] = ((a[k] & 0x1FFF) + (b[k] & 0x1FFF)) >> 1;
+    }
+}
+
+fn blend_3_1_16(a: &[u16; 16], b: &[u16; 16], out: &mut [u16; 16]) {
+    for k in 0..16usize {
+        let av = (a[k] & 0x1FFF) as u32;
+        let bv = (b[k] & 0x1FFF) as u32;
+        out[k] = (((av << 1) + av + bv) >> 2) as u16;
+    }
+}
+
+fn cdf16_cum_freq(cdf: &[u16; 16], sym: usize) -> (u16, u16) {
+    let cum = if sym == 0 { 0u16 } else { cdf[sym - 1] };
+    let hi = cdf[sym];
+    let freq = hi.saturating_sub(cum);
+    (cum, freq)
+}
+
+fn search_cdf16_slot(cdf: &[u16; 16], slot: u32) -> usize {
+    let mut lo = 0usize;
+    if (cdf[7] as u32) <= slot {
+        lo = 8;
+    }
+    if (cdf[lo + 3] as u32) <= slot {
+        lo += 4;
+    }
+    if (cdf[lo + 1] as u32) <= slot {
+        lo += 2;
+    }
+    if (cdf[lo] as u32) <= slot {
+        lo += 1;
+    }
+    lo
+}
+
+fn nc_hash_hi(tag: u32) -> usize {
+    ((tag.wrapping_mul(0x9E37_79B1)) >> 21) as usize & O2_HI_MASK
+}
+
+fn nc_hash_lo(tag: u32) -> usize {
+    ((tag.wrapping_mul(0x9E37_79B1)) >> 20) as usize & O2_LO_MASK
+}
+
+impl NcModel {
+    fn new() -> Self {
+        Self {
+            o0_hi: CDF16_INIT,
+            o0_lo: [CDF16_INIT; 16],
+            o1_hi: Box::new([CDF16_INIT; 256]),
+            o1_hi_seen: [0u8; 256],
+            o1_lo: vec![CDF16_INIT; 4096].into_boxed_slice(),
+            o1_lo_seen: vec![0u8; 4096].into_boxed_slice(),
+            o2_hi: vec![NcSlot::empty(); O2_HI_SLOTS],
+            o2_lo: vec![NcSlot::empty(); O2_LO_SLOTS],
+            targets: build_cdf16_targets(),
+        }
+    }
+
+    fn select_hi(&self, p2: u8, p1: u8, scr: &mut [u16; 16]) -> [u16; 16] {
+        let base = if self.o1_hi_seen[p1 as usize] > 0 {
+            &self.o1_hi[p1 as usize]
+        } else {
+            &self.o0_hi
+        };
+        let tag = ((p2 as u32) << 8) | (p1 as u32);
+        let slot = &self.o2_hi[nc_hash_hi(tag)];
+        if slot.tag == tag && slot.seen > 0 {
+            if slot.seen < 4 {
+                blend_half16(&slot.cdf, base, scr);
+            } else {
+                blend_3_1_16(&slot.cdf, base, scr);
+            }
+            *scr
+        } else {
+            *base
+        }
+    }
+
+    fn update_hi(&mut self, p2: u8, p1: u8, hi: usize) {
+        let p1i = p1 as usize;
+        let base_snapshot = if self.o1_hi_seen[p1i] == 0 {
+            self.o1_hi[p1i] = self.o0_hi;
+            self.o0_hi
+        } else {
+            self.o1_hi[p1i]
+        };
+        let tgt = &self.targets[hi & 15];
+        if self.o1_hi_seen[p1i] < 24 {
+            adapt_cdf16(&mut self.o0_hi, tgt, ADAPT_SB_5);
+            adapt_cdf16(&mut self.o1_hi[p1i], tgt, ADAPT_SB_4);
+            self.o1_hi_seen[p1i] += 1;
+        } else {
+            adapt_cdf16(&mut self.o1_hi[p1i], tgt, ADAPT_SB_5);
+        }
+        let tag = ((p2 as u32) << 8) | (p1 as u32);
+        let slot = &mut self.o2_hi[nc_hash_hi(tag)];
+        if slot.tag != tag {
+            slot.tag = tag;
+            slot.cdf = base_snapshot;
+            slot.seen = 0;
+        }
+        if slot.seen < 24 {
+            adapt_cdf16(&mut slot.cdf, tgt, ADAPT_SB_4);
+            slot.seen += 1;
+        } else {
+            adapt_cdf16(&mut slot.cdf, tgt, ADAPT_SB_5);
+        }
+    }
+
+    fn select_lo(&self, p2: u8, p1: u8, hi: usize, scr: &mut [u16; 16]) -> [u16; 16] {
+        let o1_idx = ((p1 as usize) << 4) | (hi & 15);
+        let base = if self.o1_lo_seen[o1_idx] > 0 {
+            &self.o1_lo[o1_idx]
+        } else {
+            &self.o0_lo[hi & 15]
+        };
+        let tag = ((p2 as u32) << 12) | ((p1 as u32) << 4) | ((hi & 15) as u32);
+        let slot = &self.o2_lo[nc_hash_lo(tag)];
+        if slot.tag == tag && slot.seen > 0 {
+            if slot.seen < 4 {
+                blend_half16(&slot.cdf, base, scr);
+            } else {
+                blend_3_1_16(&slot.cdf, base, scr);
+            }
+            *scr
+        } else {
+            *base
+        }
+    }
+
+    fn update_lo(&mut self, p2: u8, p1: u8, hi: usize, lo: usize) {
+        let hi_idx = hi & 15;
+        let o1_idx = ((p1 as usize) << 4) | hi_idx;
+        let base_snapshot = if self.o1_lo_seen[o1_idx] == 0 {
+            self.o1_lo[o1_idx] = self.o0_lo[hi_idx];
+            self.o0_lo[hi_idx]
+        } else {
+            self.o1_lo[o1_idx]
+        };
+        let tgt = &self.targets[lo & 15];
+        if self.o1_lo_seen[o1_idx] < 24 {
+            adapt_cdf16(&mut self.o0_lo[hi_idx], tgt, ADAPT_SB_5);
+            adapt_cdf16(&mut self.o1_lo[o1_idx], tgt, ADAPT_SB_4);
+            self.o1_lo_seen[o1_idx] += 1;
+        } else {
+            adapt_cdf16(&mut self.o1_lo[o1_idx], tgt, ADAPT_SB_5);
+        }
+        let tag = ((p2 as u32) << 12) | ((p1 as u32) << 4) | (hi_idx as u32);
+        let slot = &mut self.o2_lo[nc_hash_lo(tag)];
+        if slot.tag != tag {
+            slot.tag = tag;
+            slot.cdf = base_snapshot;
+            slot.seen = 0;
+        }
+        if slot.seen < 24 {
+            adapt_cdf16(&mut slot.cdf, tgt, ADAPT_SB_4);
+            slot.seen += 1;
+        } else {
+            adapt_cdf16(&mut slot.cdf, tgt, ADAPT_SB_5);
+        }
+    }
+}
+
+fn dec_nibble_checked(
+    cdf: &[u16; 16],
+    state: &mut u32,
+    stream: &[u8],
+    spos: &mut usize,
+) -> Result<usize, O1Err> {
+    let slot = *state & RANS_MASK;
+    let sym = search_cdf16_slot(cdf, slot);
+    let (cum_u16, freq_u16) = cdf16_cum_freq(cdf, sym);
+    if freq_u16 == 0 {
+        return Err(make_err(4, "degenerate zero frequency in nc_nibble CDF"));
+    }
+    let cum = cum_u16 as u32;
+    let freq = freq_u16 as u32;
+    let mut next = freq * (*state >> RANS_PROB_BITS) + (slot - cum);
+    if next < RANS_L {
+        let b0 = *stream
+            .get(*spos)
+            .ok_or_else(|| make_err(6, "nc_nibble stream underflow"))? as u32;
+        *spos += 1;
+        next = (next << 8) | b0;
+        if next < RANS_L {
+            let b1 = *stream
+                .get(*spos)
+                .ok_or_else(|| make_err(6, "nc_nibble stream underflow"))? as u32;
+            *spos += 1;
+            next = (next << 8) | b1;
+        }
+    }
+    *state = next;
+    Ok(sym)
+}
+
+/// Encodes `input` using a non-commutative Order-2 adaptive 4-bit nibble
+/// context rANS coder (`RANS_L = 1 << 23`, Q12 CDFs, zero-dead-zone EMA).
+///
+/// Forward pass records `(hi_t | (p2, p1))` then `(lo_t | (p2, p1, hi_t))`
+/// into a trace; reverse LIFO pass encodes `lo_t` before `hi_t` so forward
+/// decode pops `hi_t` before `lo_t` identically.
+pub fn nc_nibble_encode(input: &[u8]) -> Result<Vec<u8>, O1Err> {
+    let mut out = Vec::with_capacity(input.len() + 32);
+    out.extend_from_slice(&MAGIC_NC);
+    encode_varint(input.len(), &mut out);
+    if input.is_empty() {
+        return Ok(out);
+    }
+
+    let payload_start = out.len();
+    let mut model = NcModel::new();
+    let mut trace: Vec<(u16, u16)> = Vec::with_capacity(input.len() * 2);
+    let mut scr = [0u16; 16];
+    let mut p2 = 0u8;
+    let mut p1 = 0u8;
+
+    for &byte in input {
+        let hi = (byte >> 4) as usize;
+        let lo = (byte & 0x0F) as usize;
+        let hc = model.select_hi(p2, p1, &mut scr);
+        let (h_cum, h_freq) = cdf16_cum_freq(&hc, hi);
+        if h_freq == 0 {
+            return Err(make_err(4, "zero frequency in nc_nibble hi CDF"));
+        }
+        trace.push((h_cum, h_freq));
+        model.update_hi(p2, p1, hi);
+
+        let lc = model.select_lo(p2, p1, hi, &mut scr);
+        let (l_cum, l_freq) = cdf16_cum_freq(&lc, lo);
+        if l_freq == 0 {
+            return Err(make_err(4, "zero frequency in nc_nibble lo CDF"));
+        }
+        trace.push((l_cum, l_freq));
+        model.update_lo(p2, p1, hi, lo);
+
+        p2 = p1;
+        p1 = byte;
+    }
+
+    let rcp_tbl = recip12_table();
+    let mut state = RANS_L;
+    let mut rev_stream = Vec::with_capacity(input.len() + 16);
+    for &(cum, freq) in trace.iter().rev() {
+        let f = freq as u32;
+        let x_max = X_MAX_BASE * (f as u64);
+        let x = renorm_enc_byte(state, x_max, &mut rev_stream);
+        state = enc_update_q12(x, cum as u32, f, rcp_tbl);
+    }
+
+    out.push(TAG_NC);
+    pack_state_and_stream(state, &rev_stream, &mut out);
+
+    if out.len() - payload_start >= 1 + input.len() {
+        out.truncate(payload_start);
+        out.push(TAG_RAW);
+        out.extend_from_slice(input);
+    }
+    Ok(out)
+}
+
+/// Decodes a byte frame produced by `nc_nibble_encode`.
+///
+/// Fails closed with `O1Err` on invalid headers, truncation, trailing bytes,
+/// degenerate CDFs, or terminal rANS state mismatch.
+pub fn nc_nibble_decode(encoded: &[u8]) -> Result<Vec<u8>, O1Err> {
+    if encoded.len() < MAGIC_NC.len() || encoded[..4] != MAGIC_NC {
+        return Err(make_err(2, "invalid nc_nibble magic header"));
+    }
+    let mut pos = MAGIC_NC.len();
+    let orig_len = decode_varint(encoded, &mut pos)?;
+    if orig_len == 0 {
+        if pos != encoded.len() {
+            return Err(make_err(7, "unexpected trailing bytes after empty nc frame"));
+        }
+        return Ok(Vec::new());
+    }
+
+    let tag = *encoded
+        .get(pos)
+        .ok_or_else(|| make_err(6, "missing nc frame tag"))?;
+    if tag == TAG_RAW {
+        let start = pos + 1;
+        let end = start
+            .checked_add(orig_len)
+            .ok_or_else(|| make_err(6, "nc raw length overflow"))?;
+        let slice = encoded
+            .get(start..end)
+            .ok_or_else(|| make_err(6, "truncated nc raw frame"))?;
+        if end != encoded.len() {
+            return Err(make_err(7, "trailing bytes after nc raw frame"));
+        }
+        return Ok(slice.to_vec());
+    }
+    if tag != TAG_NC {
+        return Err(make_err(4, "unknown nc frame tag"));
+    }
+    pos += 1;
+
+    let (mut state, stream) = unpack_state_and_stream(encoded, &mut pos)?;
+    if pos != encoded.len() {
+        return Err(make_err(7, "trailing bytes after nc rANS stream"));
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(orig_len)
+        .map_err(|_| make_err(6, "nc decode output allocation failed"))?;
+
+    let mut model = NcModel::new();
+    let mut scr = [0u16; 16];
+    let mut p2 = 0u8;
+    let mut p1 = 0u8;
+    let mut spos = 0usize;
+
+    for _ in 0..orig_len {
+        let hc = model.select_hi(p2, p1, &mut scr);
+        let hi = dec_nibble_checked(&hc, &mut state, stream, &mut spos)?;
+        model.update_hi(p2, p1, hi);
+
+        let lc = model.select_lo(p2, p1, hi, &mut scr);
+        let lo = dec_nibble_checked(&lc, &mut state, stream, &mut spos)?;
+        model.update_lo(p2, p1, hi, lo);
+
+        let byte = (((hi & 15) as u8) << 4) | ((lo & 15) as u8);
+        out.push(byte);
+        p2 = p1;
+        p1 = byte;
+    }
+
+    if spos != stream.len() || state != RANS_L {
+        return Err(make_err(8, "final nc rANS state or stream cursor mismatch"));
+    }
+    Ok(out)
+}

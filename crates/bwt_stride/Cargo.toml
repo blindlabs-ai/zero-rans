@@ -1,0 +1,13 @@
+# Copyright 2026 BlindLabs
+[package]
+name = "bwt_stride_rt"
+version = "0.2.1"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Vendored zero-rans-rattle SA-IS BWT, MTF, Stride-LZ, and Tunnel codec (Rattle #![dialect(Rust)])"
+
+[lib]
+name = "bwt_stride_rt"
+path = "src/lib.rt"
+
+[dependencies]

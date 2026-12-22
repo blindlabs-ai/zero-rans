@@ -1,0 +1,1040 @@
+#![dialect(Rust)]
+// Copyright 2026 BlindLabs
+
+//! Zero-unsafe Burrows-Wheeler Transform (SA-IS), Move-To-Front (hot-16 SWAR
+//! + cold-240), columnar Stride-LZ77 + RLE with IEEE CRC-32, and lockstep
+//! rolling-window Tunnel frames for `zero-rans-rattle`.
+//!
+//! Single Round-Trip Laws:
+//! - `bwt_inverse(&bwt_forward(x)) == Ok(x)`
+//! - `mtf_decode(&mtf_encode(x)) == x`
+//! - `stride_lz_decode(&stride_lz_encode(x, s)?) == Ok(x)` for `s >= 1`
+//! - `tunnel_decode_packet(&mut dec, &tunnel_encode_packet(&mut enc, pkt, s)?) == Ok(pkt)`
+
+/// Error code: `stride == 0` or decoded stride exceeds `MAX_STRIDE`.
+pub const ERR_INVALID_STRIDE: u32 = 1;
+/// Error code: `primary_idx >= data.len()` on a non-empty BWT block.
+pub const ERR_BWT_PRIMARY_OOB: u32 = 2;
+/// Error code: block length exceeds `MAX_BWT_BLOCK` or `MAX_STRIDE_BLOCK`.
+pub const ERR_BLOCK_TOO_LARGE: u32 = 3;
+/// Error code: invalid magic, version, flags, or CRC-32 mismatch.
+pub const ERR_CORRUPT_HEADER: u32 = 4;
+/// Error code: unexpected end of wire buffer.
+pub const ERR_TRUNCATED: u32 = 5;
+/// Error code: checked length overflow or decoded length mismatch.
+pub const ERR_OVERFLOW: u32 = 6;
+/// Error code: LZ77 match distance is zero or exceeds current output length.
+pub const ERR_BAD_MATCH_DIST: u32 = 7;
+/// Error code: unconsumed trailing bytes after frame payload.
+pub const ERR_TRAILING_BYTES: u32 = 8;
+/// Error code: tunnel epoch or packet sequence number mismatch.
+pub const ERR_TUNNEL_DESYNC: u32 = 9;
+
+/// Maximum BWT block size (`16 MiB`, fitting 24-bit packed LF indices).
+pub const MAX_BWT_BLOCK: usize = 1 << 24;
+/// Maximum supported Stride-LZ uncompressed block size (`16 MiB`).
+pub const MAX_STRIDE_BLOCK: usize = 16 * 1024 * 1024;
+/// Maximum supported columnar stride width (`64 KiB`).
+pub const MAX_STRIDE: usize = 65_536;
+/// Rolling cross-packet tunnel history window (`64 KiB`).
+pub const TUNNEL_WINDOW: usize = 65_536;
+/// Maximum uncompressed tunnel packet size (`16 MiB`).
+pub const MAX_TUNNEL_PACKET: usize = 16 * 1024 * 1024;
+
+const SAIS_EMPTY: u32 = u32::MAX;
+const SLZ_MAGIC: [u8; 4] = [b'Z', b'S', b'L', 1];
+const TUN_MAGIC: [u8; 4] = [b'Z', b'T', b'N', 1];
+const FLAG_RAW: u8 = 0x00;
+const FLAG_DELTA_LZ: u8 = 0x01;
+const FLAG_DELTA_ONLY: u8 = 0x02;
+const TKIND_STRIDE: u8 = 0;
+const TKIND_HIST_XOR: u8 = 1;
+const HASH_BITS: u32 = 12;
+const HASH_SIZE: usize = 1 << HASH_BITS;
+const HASH_MUL: u64 = 0x9E37_79B9_7F4A_7C15;
+const MAX_MATCH_DIST: usize = 65_535;
+const MIN_MATCH_LEN: usize = 4;
+
+/// Typed error returned by `bwt_stride` operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BwtErr {
+    pub code: u32,
+    pub msg: String,
+}
+
+impl BwtErr {
+    fn new(code: u32, msg: &str) -> Self {
+        Self {
+            code,
+            msg: String::from(msg),
+        }
+    }
+}
+
+/// Result of a forward Burrows-Wheeler Transform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BwtBlock {
+    pub primary_idx: u32,
+    pub data: Vec<u8>,
+}
+
+/// Lockstep rolling-window state for cross-packet tunnel compression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TunnelState {
+    pub epoch: u32,
+    pub seq: u64,
+    history: Vec<u8>,
+}
+
+impl TunnelState {
+    pub fn new(epoch: u32) -> Self {
+        Self {
+            epoch,
+            seq: 0,
+            history: Vec::new(),
+        }
+    }
+
+    pub fn reset_epoch(&mut self, epoch: u32) {
+        self.epoch = epoch;
+        self.seq = 0;
+        self.history.clear();
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    fn push_history(&mut self, pkt: &[u8]) {
+        if pkt.len() >= TUNNEL_WINDOW {
+            self.history.clear();
+            self.history
+                .extend_from_slice(&pkt[pkt.len() - TUNNEL_WINDOW..]);
+            return;
+        }
+        let need = self.history.len() + pkt.len();
+        if need > TUNNEL_WINDOW {
+            let drop_n = need - TUNNEL_WINDOW;
+            self.history.drain(0..drop_n);
+        }
+        self.history.extend_from_slice(pkt);
+    }
+}
+
+// ---------- SA-IS Suffix Array & Circular-Rotation BWT ----------
+
+trait SaisSym: Copy + Eq {
+    fn idx(self) -> usize;
+}
+
+impl SaisSym for u8 {
+    fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+impl SaisSym for u32 {
+    fn idx(self) -> usize {
+        self as usize
+    }
+}
+
+fn prefix_sum(bkt: &[u32], ptrs: &mut [u32], ends: bool) {
+    let mut sum = 0u32;
+    for (p, &c) in ptrs.iter_mut().zip(bkt.iter()) {
+        if ends {
+            sum += c;
+            *p = sum;
+        } else {
+            *p = sum;
+            sum += c;
+        }
+    }
+}
+
+fn lms_eq<T: SaisSym>(s: &[T], typ: &[u8], a: usize, b: usize, n: usize) -> bool {
+    if s[a] != s[b] {
+        return false;
+    }
+    let mut i = a + 1;
+    let mut j = b + 1;
+    while i < n && j < n && s[i] == s[j] && (typ[i] & 1) == (typ[j] & 1) {
+        let li = typ[i] & 2;
+        let lj = typ[j] & 2;
+        if (li | lj) != 0 {
+            return li == lj;
+        }
+        i += 1;
+        j += 1;
+    }
+    false
+}
+
+fn sais_induce<T: SaisSym>(
+    s: &[T],
+    sa: &mut [u32],
+    typ: &[u8],
+    bkt: &[u32],
+    ptrs: &mut [u32],
+) {
+    let n = s.len();
+    let lim = n as u32;
+    prefix_sum(bkt, ptrs, false);
+    let last_c = s[n - 1].idx();
+    sa[ptrs[last_c] as usize] = (n - 1) as u32;
+    ptrs[last_c] += 1;
+    for r in 0..n {
+        let cur = sa[r];
+        if cur.wrapping_sub(1) < lim {
+            let prev = (cur as usize) - 1;
+            if (typ[prev] & 1) == 0 {
+                let c = s[prev].idx();
+                sa[ptrs[c] as usize] = prev as u32;
+                ptrs[c] += 1;
+            }
+        }
+    }
+    prefix_sum(bkt, ptrs, true);
+    for r in (0..n).rev() {
+        let cur = sa[r];
+        if cur.wrapping_sub(1) < lim {
+            let prev = (cur as usize) - 1;
+            if (typ[prev] & 1) != 0 {
+                let c = s[prev].idx();
+                ptrs[c] -= 1;
+                sa[ptrs[c] as usize] = prev as u32;
+            }
+        }
+    }
+}
+
+fn sais_build<T: SaisSym>(s: &[T], alpha: usize, sa: &mut [u32]) {
+    let n = s.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        sa[0] = 0;
+        return;
+    }
+    if n == 2 {
+        let ord = s[0].idx() < s[1].idx();
+        sa[0] = u32::from(!ord);
+        sa[1] = u32::from(ord);
+        return;
+    }
+    let mut bkt = vec![0u32; alpha];
+    for &x in s {
+        bkt[x.idx()] += 1;
+    }
+    if bkt[s[0].idx()] as usize == n {
+        for (r, slot) in sa[..n].iter_mut().enumerate() {
+            *slot = (n - 1 - r) as u32;
+        }
+        return;
+    }
+    let mut typ = vec![0u8; n];
+    let mut prev_s = 0u8;
+    for i in (0..n - 1).rev() {
+        let a = s[i].idx();
+        let b = s[i + 1].idx();
+        let cur_s = if a < b {
+            1
+        } else if a > b {
+            0
+        } else {
+            prev_s
+        };
+        typ[i] = cur_s;
+        prev_s = cur_s;
+    }
+    let mut ptrs = vec![0u32; alpha];
+    prefix_sum(&bkt, &mut ptrs, true);
+    sa[..n].fill(SAIS_EMPTY);
+    let mut num_lms = 0usize;
+    for i in 1..n {
+        if (typ[i] & 1) != 0 && (typ[i - 1] & 1) == 0 {
+            typ[i] |= 2;
+            let c = s[i].idx();
+            ptrs[c] -= 1;
+            sa[ptrs[c] as usize] = i as u32;
+            num_lms += 1;
+        }
+    }
+    if num_lms > 0 {
+        sais_induce(s, &mut sa[..n], &typ, &bkt, &mut ptrs);
+        let mut m = 0usize;
+        for r in 0..n {
+            let p = sa[r] as usize;
+            if (typ[p] & 2) != 0 {
+                sa[m] = p as u32;
+                m += 1;
+            }
+        }
+        sa[num_lms..n].fill(SAIS_EMPTY);
+        let mut name = 0u32;
+        let mut prev_p = sa[0] as usize;
+        sa[num_lms + (prev_p >> 1)] = 0;
+        for r in 1..num_lms {
+            let cur_p = sa[r] as usize;
+            if !lms_eq(s, &typ, prev_p, cur_p, n) {
+                name += 1;
+            }
+            sa[num_lms + (cur_p >> 1)] = name;
+            prev_p = cur_p;
+        }
+        let next_alpha = (name as usize) + 1;
+        let mut s1 = Vec::with_capacity(num_lms);
+        let mut lms_pos = Vec::with_capacity(num_lms);
+        for (i, &t) in typ.iter().enumerate().skip(1) {
+            if (t & 2) != 0 {
+                s1.push(sa[num_lms + (i >> 1)]);
+                lms_pos.push(i as u32);
+            }
+        }
+        let mut sa1 = vec![0u32; num_lms];
+        if next_alpha == num_lms {
+            for (idx, &nm) in s1.iter().enumerate() {
+                sa1[nm as usize] = idx as u32;
+            }
+        } else {
+            sais_build(&s1, next_alpha, &mut sa1);
+        }
+        sa[..n].fill(SAIS_EMPTY);
+        prefix_sum(&bkt, &mut ptrs, true);
+        for r in (0..num_lms).rev() {
+            let p = lms_pos[sa1[r] as usize];
+            let c = s[p as usize].idx();
+            ptrs[c] -= 1;
+            sa[ptrs[c] as usize] = p;
+        }
+    }
+    sais_induce(s, &mut sa[..n], &typ, &bkt, &mut ptrs);
+}
+
+/// Forward exact bijective circular-rotation Burrows-Wheeler Transform.
+pub fn bwt_forward(input: &[u8]) -> BwtBlock {
+    let n = input.len();
+    if n == 0 {
+        return BwtBlock {
+            primary_idx: 0,
+            data: Vec::new(),
+        };
+    }
+    if n == 1 {
+        return BwtBlock {
+            primary_idx: 0,
+            data: vec![input[0]],
+        };
+    }
+    assert!(n <= MAX_BWT_BLOCK, "bwt_forward input exceeds MAX_BWT_BLOCK");
+    let first = input[0];
+    if input.iter().all(|&b| b == first) {
+        return BwtBlock {
+            primary_idx: 0,
+            data: input.to_vec(),
+        };
+    }
+    let mut doubled = Vec::with_capacity(n * 2);
+    doubled.extend_from_slice(input);
+    doubled.extend_from_slice(input);
+    let mut sa = vec![0u32; n * 2];
+    sais_build(&doubled, 256, &mut sa);
+    let mut data = Vec::with_capacity(n);
+    let mut primary_idx = 0u32;
+    for &raw_pos in &sa {
+        let p = raw_pos as usize;
+        if p < n {
+            if p == 0 {
+                primary_idx = data.len() as u32;
+                data.push(input[n - 1]);
+            } else {
+                data.push(input[p - 1]);
+            }
+        }
+    }
+    BwtBlock { primary_idx, data }
+}
+
+fn build_lf_circular(bwt: &[u8], lf: &mut [u32]) {
+    let q = bwt.len() >> 2;
+    let (s0, r0) = bwt.split_at(q);
+    let (s1, r1) = r0.split_at(q);
+    let (s2, s3) = r1.split_at(q);
+    let mut cnt = [[0u32; 256]; 4];
+    for i in 0..q {
+        cnt[0][s0[i] as usize] += 1;
+        cnt[1][s1[i] as usize] += 1;
+        cnt[2][s2[i] as usize] += 1;
+        cnt[3][s3[i] as usize] += 1;
+    }
+    for &b in &s3[q..] {
+        cnt[3][b as usize] += 1;
+    }
+    let mut off = [[0u32; 256]; 4];
+    let mut sum = 0u32;
+    for b in 0..256usize {
+        off[0][b] = sum;
+        off[1][b] = sum + cnt[0][b];
+        off[2][b] = off[1][b] + cnt[1][b];
+        off[3][b] = off[2][b] + cnt[2][b];
+        sum += cnt[0][b] + cnt[1][b] + cnt[2][b] + cnt[3][b];
+    }
+    let (l0, lr0) = lf.split_at_mut(q);
+    let (l1, lr1) = lr0.split_at_mut(q);
+    let (l2, l3) = lr1.split_at_mut(q);
+    let mut push_lf = |lane: usize, slot: &mut u32, b: u8| {
+        let d = off[lane][b as usize];
+        off[lane][b as usize] = d + 1;
+        *slot = d | ((b as u32) << 24);
+    };
+    for i in 0..q {
+        push_lf(0, &mut l0[i], s0[i]);
+        push_lf(1, &mut l1[i], s1[i]);
+        push_lf(2, &mut l2[i], s2[i]);
+        push_lf(3, &mut l3[i], s3[i]);
+    }
+    for i in q..s3.len() {
+        push_lf(3, &mut l3[i], s3[i]);
+    }
+}
+
+/// Inverse exact bijective Burrows-Wheeler Transform via packed 4-lane LF-mapping.
+/// Fails closed if `!block.data.is_empty() && block.primary_idx as usize >= block.data.len()`.
+pub fn bwt_inverse(block: &BwtBlock) -> Result<Vec<u8>, BwtErr> {
+    let n = block.data.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if n > MAX_BWT_BLOCK {
+        return Err(BwtErr::new(ERR_BLOCK_TOO_LARGE, "bwt block exceeds limit"));
+    }
+    let primary = block.primary_idx as usize;
+    if primary >= n {
+        return Err(BwtErr::new(
+            ERR_BWT_PRIMARY_OOB,
+            "bwt primary_idx out of bounds",
+        ));
+    }
+    if n == 1 {
+        return Ok(vec![block.data[0]]);
+    }
+    let mut lf = vec![0u32; n];
+    build_lf_circular(&block.data, &mut lf);
+    let mut out = vec![0u8; n];
+    let mut p = primary;
+    for slot in out.iter_mut().rev() {
+        let v = lf[p];
+        p = (v & 0x00FF_FFFF) as usize;
+        *slot = (v >> 24) as u8;
+    }
+    Ok(out)
+}
+
+// ---------- Move-To-Front (Hot-16 SWAR + Cold-240) ----------
+
+fn shift_u64_rank(w: u64, rank: usize, ins: u8) -> u64 {
+    let sh = (rank as u32) << 3;
+    let lo = (1u64 << sh) - 1;
+    let hi = (!0u64 << 8) << sh;
+    (w & hi) | ((w & lo) << 8) | (ins as u64)
+}
+
+fn mtf_push_cold(hot: &mut [u64; 2], cold: &mut [u8; 240], cidx: usize, b: u8) {
+    let ev1 = (hot[1] >> 56) as u8;
+    cold.copy_within(0..cidx, 1);
+    cold[0] = ev1;
+    hot[1] = (hot[1] << 8) | (hot[0] >> 56);
+    hot[0] = (hot[0] << 8) | (b as u64);
+}
+
+fn init_mtf() -> ([u64; 2], [u8; 240]) {
+    let mut cold = [0u8; 240];
+    for (i, slot) in cold.iter_mut().enumerate() {
+        *slot = (i + 16) as u8;
+    }
+    (
+        [0x0706_0504_0302_0100u64, 0x0F0E_0D0C_0B0A_0908u64],
+        cold,
+    )
+}
+
+/// Move-To-Front encoder over all 256 byte values.
+pub fn mtf_encode(input: &[u8]) -> Vec<u8> {
+    let (mut hot, mut cold) = init_mtf();
+    let ones = 0x0101_0101_0101_0101u64;
+    let highs = 0x8080_8080_8080_8080u64;
+    let mut out = Vec::with_capacity(input.len());
+    for &b in input {
+        if b == hot[0] as u8 {
+            out.push(0);
+            continue;
+        }
+        let bpat = (b as u64).wrapping_mul(ones);
+        let eq0 = hot[0] ^ bpat;
+        let hz0 = eq0.wrapping_sub(ones) & !eq0 & highs;
+        if hz0 != 0 {
+            let r = (hz0.trailing_zeros() >> 3) as usize;
+            hot[0] = shift_u64_rank(hot[0], r, b);
+            out.push(r as u8);
+            continue;
+        }
+        let eq1 = hot[1] ^ bpat;
+        let hz1 = eq1.wrapping_sub(ones) & !eq1 & highs;
+        if hz1 != 0 {
+            let r1 = (hz1.trailing_zeros() >> 3) as usize;
+            hot[1] = shift_u64_rank(hot[1], r1, (hot[0] >> 56) as u8);
+            hot[0] = (hot[0] << 8) | (b as u64);
+            out.push((r1 + 8) as u8);
+            continue;
+        }
+        let mut cidx = 0usize;
+        while cold[cidx] != b {
+            cidx += 1;
+        }
+        mtf_push_cold(&mut hot, &mut cold, cidx, b);
+        out.push((cidx + 16) as u8);
+    }
+    out
+}
+
+/// Move-To-Front decoder (exact inverse of `mtf_encode`).
+pub fn mtf_decode(encoded: &[u8]) -> Vec<u8> {
+    let (mut hot, mut cold) = init_mtf();
+    let mut out = Vec::with_capacity(encoded.len());
+    for &rank_u8 in encoded {
+        let rank = rank_u8 as usize;
+        if rank == 0 {
+            out.push(hot[0] as u8);
+            continue;
+        }
+        let sym = if rank < 16 {
+            let sh = ((rank & 7) as u32) << 3;
+            let m_hi = 0u64.wrapping_sub(u64::from(rank >= 8));
+            let tw = (hot[0] & !m_hi) | (hot[1] & m_hi);
+            let ob = ((tw >> sh) & 0xFF) as u8;
+            let lo = (1u64 << sh) - 1;
+            let hi = (!0u64 << 8) << sh;
+            let c_in = ((ob as u64) & !m_hi) | ((hot[0] >> 56) & m_hi);
+            let part = (tw & hi) | ((tw & lo) << 8) | c_in;
+            hot[0] = (part & !m_hi) | (((hot[0] << 8) | (ob as u64)) & m_hi);
+            hot[1] = (hot[1] & !m_hi) | (part & m_hi);
+            ob
+        } else {
+            let cidx = rank - 16;
+            let ob = cold[cidx];
+            mtf_push_cold(&mut hot, &mut cold, cidx, ob);
+            ob
+        };
+        out.push(sym);
+    }
+    out
+}
+
+// ---------- Wire Helpers: Varint & IEEE 802.3 CRC-32 ----------
+
+fn write_varint(mut v: usize, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push(((v as u8) & 0x7F) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn read_varint(src: &[u8], pos: &mut usize) -> Result<usize, BwtErr> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if *pos >= src.len() {
+            return Err(BwtErr::new(ERR_TRUNCATED, "truncated varint"));
+        }
+        let b = src[*pos];
+        *pos += 1;
+        if shift >= 64 || (shift == 63 && (b & 0x7F) > 1) {
+            return Err(BwtErr::new(ERR_OVERFLOW, "varint overflow"));
+        }
+        val |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return usize::try_from(val)
+                .map_err(|_| BwtErr::new(ERR_OVERFLOW, "varint exceeds usize"));
+        }
+        shift += 7;
+    }
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn append_crc(buf: &mut Vec<u8>) {
+    let crc = crc32_ieee(buf);
+    buf.extend_from_slice(&crc.to_le_bytes());
+}
+
+fn verify_and_strip_crc<'a>(frame: &'a [u8], magic: &[u8; 4]) -> Result<&'a [u8], BwtErr> {
+    if frame.len() < magic.len() + 4 {
+        return Err(BwtErr::new(ERR_TRUNCATED, "frame shorter than header+crc"));
+    }
+    if &frame[..magic.len()] != magic {
+        return Err(BwtErr::new(ERR_CORRUPT_HEADER, "bad frame magic"));
+    }
+    let body = &frame[..frame.len() - 4];
+    let expected = u32::from_le_bytes([
+        frame[frame.len() - 4],
+        frame[frame.len() - 3],
+        frame[frame.len() - 2],
+        frame[frame.len() - 1],
+    ]);
+    if crc32_ieee(body) != expected {
+        return Err(BwtErr::new(ERR_CORRUPT_HEADER, "crc32 mismatch"));
+    }
+    Ok(body)
+}
+
+// ---------- Columnar Stride Deinterleave + Delta + RLE/LZ77 ----------
+
+fn stride_delta_encode(input: &[u8], stride: usize) -> Vec<u8> {
+    let n = input.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; n];
+    if stride == 1 || n <= stride {
+        out[0] = input[0];
+        for i in 1..n {
+            out[i] = input[i].wrapping_sub(input[i - 1]);
+        }
+        return out;
+    }
+    let mut wi = 0usize;
+    for col in 0..stride {
+        if col >= n {
+            break;
+        }
+        let mut prev = input[col];
+        out[wi] = prev;
+        wi += 1;
+        let mut r = col + stride;
+        while r < n {
+            let cur = input[r];
+            out[wi] = cur.wrapping_sub(prev);
+            prev = cur;
+            wi += 1;
+            r += stride;
+        }
+    }
+    out
+}
+
+fn stride_delta_decode(filtered: &[u8], stride: usize) -> Vec<u8> {
+    let n = filtered.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; n];
+    if stride == 1 || n <= stride {
+        let mut acc = filtered[0];
+        out[0] = acc;
+        for i in 1..n {
+            acc = acc.wrapping_add(filtered[i]);
+            out[i] = acc;
+        }
+        return out;
+    }
+    let mut ri = 0usize;
+    for col in 0..stride {
+        if col >= n {
+            break;
+        }
+        let mut acc = filtered[ri];
+        ri += 1;
+        out[col] = acc;
+        let mut r = col + stride;
+        while r < n {
+            acc = acc.wrapping_add(filtered[ri]);
+            ri += 1;
+            out[r] = acc;
+            r += stride;
+        }
+    }
+    out
+}
+
+fn load_u32_le(src: &[u8], pos: usize) -> u32 {
+    u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]])
+}
+
+fn hash4(v: u32) -> usize {
+    ((v as u64).wrapping_mul(HASH_MUL) >> (64 - HASH_BITS)) as usize
+}
+
+fn flush_literals(src: &[u8], mut start: usize, end: usize, out: &mut Vec<u8>) {
+    while start < end {
+        let chunk = (end - start).min(128);
+        out.push((chunk - 1) as u8);
+        out.extend_from_slice(&src[start..start + chunk]);
+        start += chunk;
+    }
+}
+
+fn lz_compress_core(src: &[u8], out: &mut Vec<u8>) {
+    let n = src.len();
+    let mut head = vec![u32::MAX; HASH_SIZE];
+    let mut lit_start = 0usize;
+    let mut p = 0usize;
+    while p < n {
+        // Explicit RLE run check: collapses zero-delta runs from columnar OHLCV tables.
+        if p + 2 < n && src[p] == src[p + 1] && src[p] == src[p + 2] {
+            let val = src[p];
+            let mut end = p + 3;
+            while end < n && src[end] == val {
+                end += 1;
+            }
+            let rlen = end - p;
+            if rlen >= 3 {
+                flush_literals(src, lit_start, p, out);
+                if rlen <= 64 {
+                    out.push(0x80 | ((rlen - 2) as u8));
+                } else {
+                    out.push(0xBF);
+                    write_varint(rlen - 65, out);
+                }
+                out.push(val);
+                let lim = end.min(n.saturating_sub(MIN_MATCH_LEN - 1));
+                let mut q = p;
+                while q < lim {
+                    head[hash4(load_u32_le(src, q))] = q as u32;
+                    q += 1;
+                }
+                p = end;
+                lit_start = end;
+                continue;
+            }
+        }
+        if p + MIN_MATCH_LEN <= n {
+            let h = hash4(load_u32_le(src, p));
+            let cand = head[h];
+            head[h] = p as u32;
+            if cand != u32::MAX {
+                let cpos = cand as usize;
+                let dist = p - cpos;
+                if dist >= 1 && dist <= MAX_MATCH_DIST {
+                    let mut mlen = 0usize;
+                    let max_len = n - p;
+                    while mlen < max_len && src[cpos + mlen] == src[p + mlen] {
+                        mlen += 1;
+                    }
+                    if mlen >= MIN_MATCH_LEN {
+                        flush_literals(src, lit_start, p, out);
+                        if mlen <= 65 {
+                            out.push(0xC0 | ((mlen - 3) as u8));
+                        } else {
+                            out.push(0xFF);
+                            write_varint(mlen - 66, out);
+                        }
+                        write_varint(dist, out);
+                        let end = p + mlen;
+                        let mut q = p + 1;
+                        let lim = end.min(n.saturating_sub(MIN_MATCH_LEN - 1));
+                        while q < lim {
+                            head[hash4(load_u32_le(src, q))] = q as u32;
+                            q += 1;
+                        }
+                        p = end;
+                        lit_start = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        p += 1;
+    }
+    flush_literals(src, lit_start, n, out);
+}
+
+fn lz_decompress_core(payload: &[u8], orig_len: usize) -> Result<Vec<u8>, BwtErr> {
+    let cap = orig_len.min(payload.len().saturating_mul(64).saturating_add(64));
+    let mut out = Vec::with_capacity(cap);
+    let mut cur = 0usize;
+    while cur < payload.len() {
+        let tag = payload[cur];
+        cur += 1;
+        if (tag & 0x80) == 0 {
+            let len = (tag as usize) + 1;
+            let end_in = cur
+                .checked_add(len)
+                .ok_or_else(|| BwtErr::new(ERR_OVERFLOW, "literal length overflow"))?;
+            if end_in > payload.len() {
+                return Err(BwtErr::new(ERR_TRUNCATED, "truncated literal run"));
+            }
+            let end_out = out
+                .len()
+                .checked_add(len)
+                .ok_or_else(|| BwtErr::new(ERR_OVERFLOW, "output overflow"))?;
+            if end_out > orig_len {
+                return Err(BwtErr::new(ERR_OVERFLOW, "literal exceeds orig_len"));
+            }
+            out.extend_from_slice(&payload[cur..end_in]);
+            cur = end_in;
+        } else if (tag & 0xC0) == 0x80 {
+            let code = (tag & 0x3F) as usize;
+            let len = if code < 63 {
+                code + 2
+            } else {
+                65usize
+                    .checked_add(read_varint(payload, &mut cur)?)
+                    .ok_or_else(|| BwtErr::new(ERR_OVERFLOW, "rle length overflow"))?
+            };
+            if cur >= payload.len() {
+                return Err(BwtErr::new(ERR_TRUNCATED, "truncated rle byte"));
+            }
+            let val = payload[cur];
+            cur += 1;
+            let end_out = out
+                .len()
+                .checked_add(len)
+                .ok_or_else(|| BwtErr::new(ERR_OVERFLOW, "rle output overflow"))?;
+            if end_out > orig_len {
+                return Err(BwtErr::new(ERR_OVERFLOW, "rle exceeds orig_len"));
+            }
+            out.resize(end_out, val);
+        } else {
+            let code = (tag & 0x3F) as usize;
+            let len = if code < 63 {
+                code + 3
+            } else {
+                66usize
+                    .checked_add(read_varint(payload, &mut cur)?)
+                    .ok_or_else(|| BwtErr::new(ERR_OVERFLOW, "match length overflow"))?
+            };
+            let dist = read_varint(payload, &mut cur)?;
+            if dist == 0 || dist > out.len() {
+                return Err(BwtErr::new(ERR_BAD_MATCH_DIST, "invalid lz match dist"));
+            }
+            let end_out = out
+                .len()
+                .checked_add(len)
+                .ok_or_else(|| BwtErr::new(ERR_OVERFLOW, "match output overflow"))?;
+            if end_out > orig_len {
+                return Err(BwtErr::new(ERR_OVERFLOW, "match exceeds orig_len"));
+            }
+            // Exact bytewise overlap copy preserves causal RLE/periodic semantics.
+            for _ in 0..len {
+                let b = out[out.len() - dist];
+                out.push(b);
+            }
+        }
+    }
+    if out.len() != orig_len {
+        return Err(BwtErr::new(ERR_OVERFLOW, "decoded length mismatch"));
+    }
+    Ok(out)
+}
+
+/// Columnar/fixed-stride deinterleave + wrapping delta + RLE/LZ77 encoder.
+/// Fails closed if `stride == 0`, `stride > MAX_STRIDE`, or `input.len() > MAX_STRIDE_BLOCK`.
+pub fn stride_lz_encode(input: &[u8], stride: usize) -> Result<Vec<u8>, BwtErr> {
+    if stride == 0 || stride > MAX_STRIDE {
+        return Err(BwtErr::new(ERR_INVALID_STRIDE, "stride must be 1..=65536"));
+    }
+    if input.len() > MAX_STRIDE_BLOCK {
+        return Err(BwtErr::new(
+            ERR_BLOCK_TOO_LARGE,
+            "stride_lz input exceeds limit",
+        ));
+    }
+    let mut out = Vec::with_capacity(input.len() + 24);
+    out.extend_from_slice(&SLZ_MAGIC);
+    if input.is_empty() {
+        out.push(FLAG_RAW);
+        write_varint(stride, &mut out);
+        write_varint(0, &mut out);
+        append_crc(&mut out);
+        return Ok(out);
+    }
+    let filtered = stride_delta_encode(input, stride);
+    let mut lz_buf = Vec::with_capacity(filtered.len() / 2 + 16);
+    lz_compress_core(&filtered, &mut lz_buf);
+    if lz_buf.len() < input.len() {
+        out.push(FLAG_DELTA_LZ);
+        write_varint(stride, &mut out);
+        write_varint(input.len(), &mut out);
+        out.extend_from_slice(&lz_buf);
+    } else if filtered.len() == input.len() && input.len() >= 16 && lz_buf.len() <= input.len() + 4 {
+        out.push(FLAG_DELTA_ONLY);
+        write_varint(stride, &mut out);
+        write_varint(input.len(), &mut out);
+        out.extend_from_slice(&filtered);
+    } else {
+        out.push(FLAG_RAW);
+        write_varint(stride, &mut out);
+        write_varint(input.len(), &mut out);
+        out.extend_from_slice(input);
+    }
+    append_crc(&mut out);
+    Ok(out)
+}
+
+/// Exact inverse of `stride_lz_encode`; fails closed on any corruption or truncation.
+pub fn stride_lz_decode(encoded: &[u8]) -> Result<Vec<u8>, BwtErr> {
+    let body = verify_and_strip_crc(encoded, &SLZ_MAGIC)?;
+    let mut cur = SLZ_MAGIC.len();
+    if cur >= body.len() {
+        return Err(BwtErr::new(ERR_TRUNCATED, "missing stride_lz flags"));
+    }
+    let flags = body[cur];
+    cur += 1;
+    let stride = read_varint(body, &mut cur)?;
+    if stride == 0 || stride > MAX_STRIDE {
+        return Err(BwtErr::new(ERR_INVALID_STRIDE, "invalid decoded stride"));
+    }
+    let orig_len = read_varint(body, &mut cur)?;
+    if orig_len > MAX_STRIDE_BLOCK {
+        return Err(BwtErr::new(
+            ERR_BLOCK_TOO_LARGE,
+            "decoded orig_len exceeds limit",
+        ));
+    }
+    let payload = &body[cur..];
+    match flags {
+        FLAG_RAW => {
+            if payload.len() != orig_len {
+                let code = if payload.len() < orig_len {
+                    ERR_TRUNCATED
+                } else {
+                    ERR_TRAILING_BYTES
+                };
+                return Err(BwtErr::new(code, "raw payload length mismatch"));
+            }
+            Ok(payload.to_vec())
+        }
+        FLAG_DELTA_ONLY => {
+            if payload.len() != orig_len {
+                let code = if payload.len() < orig_len {
+                    ERR_TRUNCATED
+                } else {
+                    ERR_TRAILING_BYTES
+                };
+                return Err(BwtErr::new(code, "delta payload length mismatch"));
+            }
+            Ok(stride_delta_decode(payload, stride))
+        }
+        FLAG_DELTA_LZ => {
+            let filtered = lz_decompress_core(payload, orig_len)?;
+            Ok(stride_delta_decode(&filtered, stride))
+        }
+        _ => Err(BwtErr::new(ERR_CORRUPT_HEADER, "unknown stride_lz flags")),
+    }
+}
+
+// ---------- Lockstep Rolling-Window Tunnel Codec ----------
+
+/// Encodes one packet against rolling `TunnelState`, failing closed on invalid input.
+/// Advances `state.seq` and appends to `state.history` only after framing succeeds.
+pub fn tunnel_encode_packet(
+    state: &mut TunnelState,
+    packet: &[u8],
+    stride: usize,
+) -> Result<Vec<u8>, BwtErr> {
+    if packet.len() > MAX_TUNNEL_PACKET {
+        return Err(BwtErr::new(
+            ERR_BLOCK_TOO_LARGE,
+            "tunnel packet exceeds MAX_TUNNEL_PACKET",
+        ));
+    }
+    let direct = stride_lz_encode(packet, stride)?;
+    let (kind, payload) = if !packet.is_empty() && state.history.len() >= packet.len() {
+        let base = state.history.len() - packet.len();
+        let mut xored = Vec::with_capacity(packet.len());
+        for (i, &b) in packet.iter().enumerate() {
+            xored.push(b ^ state.history[base + i]);
+        }
+        let xenc = stride_lz_encode(&xored, stride)?;
+        if xenc.len() < direct.len() {
+            (TKIND_HIST_XOR, xenc)
+        } else {
+            (TKIND_STRIDE, direct)
+        }
+    } else {
+        (TKIND_STRIDE, direct)
+    };
+    let mut frame = Vec::with_capacity(payload.len() + 28);
+    frame.extend_from_slice(&TUN_MAGIC);
+    frame.extend_from_slice(&state.epoch.to_le_bytes());
+    frame.extend_from_slice(&state.seq.to_le_bytes());
+    frame.push(kind);
+    write_varint(packet.len(), &mut frame);
+    frame.extend_from_slice(&payload);
+    append_crc(&mut frame);
+    state.seq = state.seq.wrapping_add(1);
+    state.push_history(packet);
+    Ok(frame)
+}
+
+/// Decodes one lockstep tunnel frame, failing closed on desync, CRC error, or truncation.
+/// Mutates `state` only after full validation and decode succeed.
+pub fn tunnel_decode_packet(state: &mut TunnelState, frame: &[u8]) -> Result<Vec<u8>, BwtErr> {
+    let body = verify_and_strip_crc(frame, &TUN_MAGIC)?;
+    let mut cur = TUN_MAGIC.len();
+    if body.len() < cur + 13 {
+        return Err(BwtErr::new(ERR_TRUNCATED, "truncated tunnel header"));
+    }
+    let epoch = u32::from_le_bytes([body[cur], body[cur + 1], body[cur + 2], body[cur + 3]]);
+    cur += 4;
+    let seq = u64::from_le_bytes([
+        body[cur],
+        body[cur + 1],
+        body[cur + 2],
+        body[cur + 3],
+        body[cur + 4],
+        body[cur + 5],
+        body[cur + 6],
+        body[cur + 7],
+    ]);
+    cur += 8;
+    if epoch != state.epoch || seq != state.seq {
+        return Err(BwtErr::new(ERR_TUNNEL_DESYNC, "tunnel epoch/seq mismatch"));
+    }
+    let kind = body[cur];
+    cur += 1;
+    let orig_len = read_varint(body, &mut cur)?;
+    if orig_len > MAX_TUNNEL_PACKET {
+        return Err(BwtErr::new(
+            ERR_BLOCK_TOO_LARGE,
+            "tunnel orig_len exceeds limit",
+        ));
+    }
+    let inner = stride_lz_decode(&body[cur..])?;
+    if inner.len() != orig_len {
+        return Err(BwtErr::new(ERR_OVERFLOW, "tunnel packet length mismatch"));
+    }
+    let packet = match kind {
+        TKIND_STRIDE => inner,
+        TKIND_HIST_XOR => {
+            if state.history.len() < orig_len {
+                return Err(BwtErr::new(
+                    ERR_TUNNEL_DESYNC,
+                    "tunnel history shorter than xor packet",
+                ));
+            }
+            let base = state.history.len() - orig_len;
+            let mut out = Vec::with_capacity(orig_len);
+            for (i, &b) in inner.iter().enumerate() {
+                out.push(b ^ state.history[base + i]);
+            }
+            out
+        }
+        _ => return Err(BwtErr::new(ERR_CORRUPT_HEADER, "unknown tunnel kind")),
+    };
+    state.seq = state.seq.wrapping_add(1);
+    state.push_history(&packet);
+    Ok(packet)
+}

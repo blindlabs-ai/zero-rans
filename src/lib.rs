@@ -91,6 +91,7 @@ pub mod cpu_spec;
 pub mod lz_split;
 pub mod nc_nibble;
 pub mod rans8;
+pub mod rattle_wrapper;
 pub mod residual;
 pub mod socket_kernels;
 pub mod socket_lz2d;
@@ -116,6 +117,11 @@ pub use rans8::{
     encode_4way, encode_4way_with_scale, encode_8way, encode_8way_with_model,
     encode_8way_with_scale, encode_order1_8way, ContextMap, RansModel, ScaleBits, MAGIC_RANS,
     RANS_L,
+};
+pub use rattle_wrapper::{
+    rattle_compress, rattle_decode_video_residual, rattle_decompress,
+    rattle_decompress_with_limit, rattle_encode_video_residual, RattleCodecMode,
+    MAGIC_RATTLE_WRAPPER,
 };
 pub use residual::{
     decode_residuals_4x4, decode_residuals_4x4_with_limit, decode_residuals_8x8,

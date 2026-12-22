@@ -1,14 +1,13 @@
+# Copyright 2026 BlindLabs
 [package]
-name = "socket_lz2d"
-version = "0.1.0"
+name = "socket_lz2d_rt"
+version = "0.2.1"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
-description = "Vendored zero-rans-rattle 2D Socket LZ (LZ2D) and adaptive streaming block codec (ADST) (Rattle #![dialect(Rust)])"
+description = "Vendored zero-rans-rattle 2D Socket LZ (LZ2D) and adaptive streaming codec (Rattle #![dialect(Rust)])"
 
 [lib]
-name = "socket_lz2d"
+name = "socket_lz2d_rt"
 path = "src/lib.rt"
-
-[workspace]
 
 [dependencies]

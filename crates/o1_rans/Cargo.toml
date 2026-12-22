@@ -1,0 +1,13 @@
+# Copyright 2026 BlindLabs
+[package]
+name = "o1_rans_rt"
+version = "0.2.1"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Vendored zero-rans-rattle Order-1 rANS and Order-2 adaptive nibble coder (Rattle #![dialect(Rust)])"
+
+[lib]
+name = "o1_rans_rt"
+path = "src/lib.rt"
+
+[dependencies]
