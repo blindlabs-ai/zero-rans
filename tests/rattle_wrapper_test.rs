@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use zero_rans::rattle_wrapper::video_res_rt::Predictor;
+use zero_rans::zrans::ZransProfile;
 use zero_rans::{
     rattle_compress, rattle_decode_video_residual, rattle_decompress,
     rattle_decompress_with_limit, rattle_encode_video_residual, Error, RattleCodecMode,
@@ -52,6 +53,12 @@ fn all_rattle_modes_roundtrip_bit_exact() {
         RattleCodecMode::AdaptiveStream {
             block_size: 1024,
             stride: 64,
+        },
+        RattleCodecMode::Zrans {
+            profile: ZransProfile::VpnFast,
+        },
+        RattleCodecMode::Zrans {
+            profile: ZransProfile::MaxRatio,
         },
         RattleCodecMode::AutoBest,
     ];

@@ -1,0 +1,364 @@
+#![dialect(Rust)]
+// Copyright 2026 BlindLabs
+
+//! Canonical `ZRANS` 16-bit word-renormalized rANS entropy backend (`.rt`).
+//!
+//! Single Source of Truth (SSOT) shared underneath `src/zrans/`, `src/rans8.rs`,
+//! `src/socket_lz2d.rs`, `src/socket_rans.rs`, `src/video.rs`, `src/residual.rs`,
+//! `src/lz_split.rs`, `src/nc_nibble.rs`, and `src/rattle_wrapper.rs`.
+//!
+//! Carrier invariants (exact modular `u32` / `u64`, zero floats, zero `std::`):
+//! - `RANS_L = 1 << 15` (`32_768`), `RANS_UPPER = 1 << 31`
+//! - 12-bit (`M = 4096`) and 14-bit (`M = 16384`) Granlund-Montgomery reciprocal
+//!   division (`q = floor(x / f)` with zero hardware `div` in encode loops)
+//! - Branchless 16-bit word refill (`2^15 <= x < 2^31`)
+
+/// Lower bound of the 32-bit rANS state (`2^15`), guaranteeing `2^15 <= x < 2^31`.
+pub const RANS_L: u32 = 1 << 15;
+/// Exclusive upper bound of the 32-bit rANS state (`2^31`).
+pub const RANS_UPPER: u32 = 1 << 31;
+/// Standard 12-bit probability precision (`M = 4096`).
+pub const RANS_BITS_12: u32 = 12;
+/// Standard 12-bit normalized probability total (`4096`).
+pub const RANS_M_12: u32 = 1 << RANS_BITS_12;
+/// Bitmask for 12-bit slot extraction (`4095`).
+pub const RANS_MASK_12: u32 = RANS_M_12 - 1;
+
+// round(65536 * log2(1 + i / 64)) for i = 0..=64
+const LOG2_MANT_Q16: [u16; 65] = [
+    0, 1466, 2909, 4331, 5732, 7112, 8473, 9814, 11136, 12440, 13727, 14996, 16248, 17484, 18704,
+    19909, 21098, 22272, 23433, 24579, 25711, 26830, 27936, 29029, 30109, 31178, 32234, 33279,
+    34312, 35334, 36346, 37346, 38336, 39316, 40286, 41246, 42196, 43137, 44068, 44990, 45904,
+    46809, 47705, 48593, 49472, 50344, 51207, 52063, 52911, 53751, 54584, 55410, 56229, 57040,
+    57845, 58643, 59434, 60219, 60997, 61769, 62534, 63294, 64047, 64794, 65535,
+];
+
+/// Precomputed division-free reciprocal-multiplication encoder entry for one byte symbol.
+#[repr(C, align(32))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncSym {
+    /// Normalized symbol frequency (`0` for absent symbol, `1..=1<<scale_bits` otherwise).
+    pub freq: u32,
+    /// Cumulative frequency offset (`0..1<<scale_bits`).
+    pub cum: u32,
+    /// Upper renormalization threshold `((RANS_L >> scale_bits) << 16) * freq`.
+    pub x_max: u32,
+    /// Granlund-Montgomery reciprocal `ceil(2^rcp_shift / freq)`.
+    pub rcp: u64,
+    /// Right-shift exponent `31 + ceil(log2(freq))`.
+    pub rcp_shift: u32,
+}
+
+/// Compute upper state refill threshold `x_max` for an rANS symbol frequency.
+#[inline(always)]
+pub const fn calc_enc_sym_x_max(freq: u32, scale_bits: u32) -> u32 {
+    ((RANS_L >> (scale_bits & 15)) << 16).wrapping_mul(freq)
+}
+
+impl EncSym {
+    /// Builds a division-free `EncSym` from `(freq, cum, scale_bits)`.
+    #[inline]
+    pub fn from_freq_cum(freq: u32, cum: u32, scale_bits: u32) -> Self {
+        if freq == 0 {
+            return Self::default();
+        }
+        let x_max = calc_enc_sym_x_max(freq, scale_bits);
+        let l = if freq == 1 { 0u32 } else { (freq - 1).ilog2() + 1 };
+        let rcp_shift = 31 + l;
+        let rcp = (1u64 << rcp_shift).div_ceil(u64::from(freq));
+        Self {
+            freq,
+            cum,
+            x_max,
+            rcp,
+            rcp_shift,
+        }
+    }
+}
+
+/// Builds a 256-entry 12-bit `EncSym` table from normalized frequencies summing to `4096`.
+#[inline]
+pub fn build_enc_table_12(freqs: &[u16; 256]) -> [EncSym; 256] {
+    let mut enc = [EncSym::default(); 256];
+    let mut cum = 0u32;
+    let mut s = 0usize;
+    while s < 256 {
+        let f = u32::from(freqs[s]);
+        if f != 0 {
+            enc[s] = EncSym::from_freq_cum(f, cum, RANS_BITS_12);
+            cum = cum.wrapping_add(f);
+        }
+        s += 1;
+    }
+    enc
+}
+
+/// Quantize `prev` by upper 4 bits (`0..=15`) for `HighNibble` order-1 context bucketing.
+#[inline(always)]
+pub const fn context_bucket_high_nibble(prev: u8) -> usize {
+    (prev >> 4) as usize
+}
+
+/// Quantize `prev` verbatim for `0..=14` and cap `>= 15` to `15` for `Low15` bucketing.
+#[inline(always)]
+pub const fn context_bucket_low15(prev: u8) -> usize {
+    if prev < 15 { prev as usize } else { 15 }
+}
+
+/// Branchless single-lane 16-bit rANS refill step returning `(next_state, advance_bytes)`.
+#[inline(always)]
+pub const fn rans_refill_branchless(next: u32, word: u16) -> (u32, usize) {
+    let need = if next < RANS_L { 1u32 } else { 0u32 };
+    let mask = 0u32.wrapping_sub(need);
+    let refilled = (next << 16) | (word as u32);
+    (next ^ ((refilled ^ next) & mask), (need as usize) << 1)
+}
+
+/// Pure reciprocal-division single-lane rANS encode kernel (`st_in = [state, x_max, freq, cum]`).
+#[inline(always)]
+pub fn rans_enc_step_core(st_in: &[u32; 4], rcp_in: &[u64; 3], st_out: &mut [u32; 2]) {
+    let state = st_in[0];
+    let need = if state >= st_in[1] { 1u32 } else { 0u32 };
+    let x = if need != 0 { state >> 16 } else { state };
+    let rshift = (rcp_in[1] as u32) & 63;
+    let sbits = (rcp_in[2] as u32) & 15;
+    let q = ((x as u64).wrapping_mul(rcp_in[0]) >> rshift) as u32;
+    let r = x.wrapping_sub(q.wrapping_mul(st_in[2]));
+    st_out[0] = q.wrapping_shl(sbits).wrapping_add(r).wrapping_add(st_in[3]);
+    st_out[1] = need;
+}
+
+/// 4-lane reciprocal-division rANS encode kernel (`meta` = 4x`[x_max, freq, cum, rshift]`).
+#[inline(always)]
+pub fn rans_enc_4lanes_core(
+    states: &[u32; 4],
+    meta: &[u32; 16],
+    rcp: &[u64; 4],
+    sbits: u32,
+    next_states: &mut [u32; 4],
+    emit: &mut [u16; 5],
+) {
+    let sb = sbits & 15;
+    let mut mask = 0u16;
+    let mut k = 0usize;
+    while k < 4 {
+        let state = states[k];
+        let base = k * 4;
+        let need = if state >= meta[base] { 1u32 } else { 0u32 };
+        let x = if need != 0 { state >> 16 } else { state };
+        let rs = meta[base + 3] & 63;
+        let q = ((x as u64).wrapping_mul(rcp[k]) >> rs) as u32;
+        let r = x.wrapping_sub(q.wrapping_mul(meta[base + 1]));
+        next_states[k] = q
+            .wrapping_shl(sb)
+            .wrapping_add(r)
+            .wrapping_add(meta[base + 2]);
+        emit[k] = (state & 0xFFFF) as u16;
+        mask |= (need as u16) << (k as u32);
+        k += 1;
+    }
+    emit[4] = mask;
+}
+
+/// Branchless single-step 12-bit rANS encoder into a 64-word staging window.
+#[inline(always)]
+pub fn rans_enc_step_12(
+    state: u32,
+    enc: &EncSym,
+    stage: &mut [u16; 64],
+    lp: &mut usize,
+) -> u32 {
+    let need = usize::from(state >= enc.x_max);
+    stage[*lp & 63] = state as u16;
+    *lp += need;
+    let x = if need != 0 { state >> 16 } else { state };
+    let q = ((x as u64).wrapping_mul(enc.rcp) >> (enc.rcp_shift & 63)) as u32;
+    q.wrapping_shl(RANS_BITS_12)
+        .wrapping_add(x.wrapping_sub(q.wrapping_mul(enc.freq)))
+        .wrapping_add(enc.cum)
+}
+
+/// 4-way unrolled byte histogram avoiding store-forwarding stalls.
+#[inline]
+pub fn count_bytes_4way(src: &[u8]) -> [u32; 256] {
+    let (mut c0, mut c1, mut c2, mut c3) = ([0u32; 256], [0u32; 256], [0u32; 256], [0u32; 256]);
+    let mut chunks = src.chunks_exact(4);
+    for ch in &mut chunks {
+        c0[ch[0] as usize] += 1;
+        c1[ch[1] as usize] += 1;
+        c2[ch[2] as usize] += 1;
+        c3[ch[3] as usize] += 1;
+    }
+    for &b in chunks.remainder() {
+        c0[b as usize] += 1;
+    }
+    let mut i = 0usize;
+    while i < 256 {
+        c0[i] += c1[i] + c2[i] + c3[i];
+        i += 1;
+    }
+    c0
+}
+
+/// Normalizes raw byte counts to sum exactly to `RANS_M_12 = 4096`, preserving non-zero symbols.
+pub fn normalize_counts_12(counts: &[u32; 256]) -> Option<[u16; 256]> {
+    let mut tot = 0u64;
+    for &c in counts {
+        tot += u64::from(c);
+    }
+    if tot == 0 {
+        return None;
+    }
+    let shift = 70 + tot.ilog2();
+    let rcp = ((1u128 << shift) + (tot as u128) - 1) / (tot as u128);
+    let half = (tot >> 1) as u128;
+    let mut freqs = [0u16; 256];
+    let mut sum = 0u32;
+    let mut max_s = 0usize;
+    let mut s = 0usize;
+    while s < 256 {
+        let c = counts[s];
+        if c != 0 {
+            if c > counts[max_s] {
+                max_s = s;
+            }
+            let scaled = ((((c as u128) * (RANS_M_12 as u128) + half) * rcp) >> shift) as u16;
+            let f = if scaled == 0 { 1 } else { scaled };
+            freqs[s] = f;
+            sum += u32::from(f);
+        }
+        s += 1;
+    }
+    while sum > RANS_M_12 {
+        let mut best = 256usize;
+        let mut best_f = 1u16;
+        let mut i = 0usize;
+        while i < 256 {
+            if freqs[i] > best_f {
+                best_f = freqs[i];
+                best = i;
+            }
+            i += 1;
+        }
+        if best == 256 {
+            return None;
+        }
+        let excess = (sum - RANS_M_12) as u16;
+        let avail = freqs[best] - 1;
+        let step = if excess < avail { excess } else { avail };
+        freqs[best] -= step;
+        sum -= u32::from(step);
+    }
+    if sum < RANS_M_12 {
+        freqs[max_s] += (RANS_M_12 - sum) as u16;
+    }
+    Some(freqs)
+}
+
+/// Fills a 4096-entry packed 12-bit decode LUT (`sym | (off << 8) | ((freq - 1) << 20)`).
+pub fn fill_decode_lut_12(lut: &mut [u32], freqs: &[u16; 256]) -> bool {
+    if lut.len() < RANS_M_12 as usize {
+        return false;
+    }
+    let mut cum = 0usize;
+    let mut s = 0usize;
+    while s < 256 {
+        let f = usize::from(freqs[s]);
+        if f != 0 {
+            if cum + f > RANS_M_12 as usize {
+                return false;
+            }
+            let base = (s as u32) | (((f as u32) - 1) << 20);
+            let mut off = 0usize;
+            while off < f {
+                lut[cum + off] = base | ((off as u32) << 8);
+                off += 1;
+            }
+            cum += f;
+        }
+        s += 1;
+    }
+    cum == RANS_M_12 as usize
+}
+
+/// Pure-integer Q16 `log2(x)` (`65536 = 1.0`).
+#[inline(always)]
+pub fn log2_q16(x: u32) -> u32 {
+    if x <= 1 {
+        return 0;
+    }
+    let e = 31 - x.leading_zeros();
+    let norm = x << (31 - e);
+    let idx = ((norm >> 25) & 63) as usize;
+    let b = u32::from(LOG2_MANT_Q16[idx]);
+    let nx = u32::from(LOG2_MANT_Q16[idx + 1]);
+    (e << 16) + b + (((nx - b) * ((norm >> 17) & 255) + 128) >> 8)
+}
+
+/// Pure-integer order-0 Shannon entropy in Q16 bits/byte (`65536 = 1 bit/byte`).
+pub fn shannon_h0_q16(src: &[u8]) -> u32 {
+    if src.is_empty() {
+        return 0;
+    }
+    let mut counts = [0u32; 256];
+    let q = src.len() >> 2;
+    let n = if src.len() <= 4096 {
+        for &b in src {
+            counts[b as usize] += 1;
+        }
+        src.len()
+    } else {
+        for off in [0, q, q << 1, q * 3] {
+            for &b in &src[off..off + 1024] {
+                counts[b as usize] += 1;
+            }
+        }
+        4096
+    };
+    let ln = log2_q16(n as u32);
+    let mut total_bits = 0u64;
+    for &c in &counts {
+        if c > 0 {
+            total_bits += u64::from(c) * u64::from(ln.saturating_sub(log2_q16(c)));
+        }
+    }
+    (total_bits / (n as u64)) as u32
+}
+
+/// Encodes `v` as an unsigned LEB128 varint into `out`.
+#[inline]
+pub fn encode_varint(mut v: usize, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push(((v & 0x7F) as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+/// Decodes an unsigned LEB128 varint from `wire`, returning `(value, bytes_consumed)`.
+#[inline]
+pub fn decode_varint(wire: &[u8]) -> Option<(usize, usize)> {
+    let mut val = 0usize;
+    let mut shift = 0u32;
+    let max_bytes = (usize::BITS / 7 + 1) as usize;
+    let lim = if wire.len() < max_bytes { wire.len() } else { max_bytes };
+    let mut i = 0usize;
+    while i < lim {
+        let b = wire[i];
+        let low = (b & 0x7F) as usize;
+        if shift >= usize::BITS {
+            return None;
+        }
+        let shifted = low.checked_shl(shift)?;
+        if (shifted >> shift) != low {
+            return None;
+        }
+        val |= shifted;
+        if (b & 0x80) == 0 {
+            return Some((val, i + 1));
+        }
+        shift += 7;
+        i += 1;
+    }
+    None
+}

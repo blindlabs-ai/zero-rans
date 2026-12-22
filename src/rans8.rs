@@ -1,4 +1,5 @@
-//! 4-way and 8-way interleaved SIMD-friendly rANS entropy coding (`BRN1`).
+//! 4-way and 8-way interleaved SIMD-friendly rANS entropy coding (`BRN1`),
+//! backed by the shared Rattle (`.rt`) `ZRANS` entropy kernel (`crate::zrans::zrans_core`).
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -7,12 +8,13 @@ use crate::wire::{
     balanced_chunks, expect_magic, framed_header_crc, write_framed_header, write_varint_u32,
     Error, Reader, Result, DEFAULT_MAX_DECODE_BYTES,
 };
+pub use crate::zrans::zrans_core::RANS_L;
+pub(crate) use crate::zrans::zrans_core::{
+    context_bucket_high_nibble, context_bucket_low15, rans_refill_branchless, EncSym, RANS_UPPER,
+};
 
 /// Framed rANS stream magic header (`BRN1`).
 pub const MAGIC_RANS: [u8; 4] = *b"BRN1";
-/// Lower bound of the 32-bit rANS state (`2^15`), guaranteeing `2^15 <= x < 2^31`.
-pub const RANS_L: u32 = 1 << 15;
-pub(crate) const RANS_UPPER: u32 = 1 << 31;
 pub(crate) const BATCH_STEPS: usize = 64;
 pub(crate) const MAX_STAGE_WORDS: usize = BATCH_STEPS * 8;
 pub(crate) const MAX_WIN_BYTES: usize = MAX_STAGE_WORDS * 2;
@@ -47,26 +49,6 @@ pub enum ContextMap {
     #[doc = "Bucket 0..=14 verbatim and >= 15 into bucket 15: effective for runs/levels."] Low15,
 }
 
-/// Quantize `prev` by upper 4 bits (`0..=15`) for `HighNibble` order-1 context bucketing.
-/// @domain prev: 0..=255
-#[inline]
-const fn context_bucket_high_nibble(prev: u8) -> usize { (prev >> 4) as usize }
-
-/// Quantize `prev` verbatim for `0..=14` and cap `>= 15` to `15` for `Low15` bucketing.
-/// @domain prev: 0..=255
-#[inline]
-const fn context_bucket_low15(prev: u8) -> usize { if prev < 15 { prev as usize } else { 15 } }
-
-/// Branchless single-lane 16-bit rANS refill step returning `(next_state, advance_bytes)`.
-/// @domain next: 0..=2147483647, word: 0..=65535
-#[inline(always)]
-pub(crate) const fn rans_refill_branchless(next: u32, word: u16) -> (u32, usize) {
-    let need = if next < 32_768 { 1u32 } else { 0u32 };
-    let mask = 0u32.wrapping_sub(need);
-    let refilled = (next << 16) | (word as u32);
-    (next ^ ((refilled ^ next) & mask), (need as usize) << 1)
-}
-
 impl ContextMap {
     #[inline]
     const fn bucket(self, prev: u8) -> usize {
@@ -74,29 +56,6 @@ impl ContextMap {
             Self::HighNibble => context_bucket_high_nibble(prev),
             Self::Low15 => context_bucket_low15(prev),
         }
-    }
-}
-
-/// Precomputed reciprocal-division encoder entry for a single byte symbol.
-#[repr(C, align(32))]
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct EncSym {
-    pub(crate) freq: u32,
-    pub(crate) cum: u32,
-    pub(crate) x_max: u32,
-    pub(crate) rcp: u64,
-    pub(crate) rcp_shift: u32,
-}
-
-impl EncSym {
-    #[inline]
-    pub(crate) fn from_freq_cum(freq: u32, cum: u32, scale_bits: u32) -> Self {
-        if freq == 0 { return Self::default(); }
-        let x_max = ((RANS_L >> scale_bits) << 16) * freq;
-        let l = if freq == 1 { 0u32 } else { (freq - 1).ilog2() + 1 };
-        let rcp_shift = 31 + l;
-        let rcp = (1u64 << rcp_shift).div_ceil(u64::from(freq));
-        Self { freq, cum, x_max, rcp, rcp_shift }
     }
 }
 

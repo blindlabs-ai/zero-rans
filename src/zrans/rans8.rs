@@ -1,14 +1,17 @@
 #![forbid(unsafe_code)]
-//! Shared 8-way 12-bit rANS entropy engine (`#![no_std]` + `alloc`, `0` floats, 7-bit ASCII).
+//! Shared 8-way 12-bit rANS entropy engine (`#![no_std]` + `alloc`, `0` floats, 7-bit ASCII),
+//! delegating core math directly to the canonical Rattle (`.rt`) `zrans_core` backend.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-const RANS_BITS: u32 = 12;
-const RANS_M: u32 = 1 << RANS_BITS;
-const RANS_MASK: u32 = RANS_M - 1;
-const RANS_L: u32 = 1 << 15;
-const RANS_UPPER: u32 = 1 << 31;
+pub use zrans_core::{decode_varint, encode_varint, shannon_h0_q16};
+use zrans_core::{
+    build_enc_table_12 as build_enc_table, count_bytes_4way, fill_decode_lut_12 as fill_decode_lut,
+    log2_q16, normalize_counts_12 as normalize_counts, rans_enc_step_12 as rans_enc_step, EncSym,
+    RANS_BITS_12 as RANS_BITS, RANS_L, RANS_M_12 as RANS_M, RANS_MASK_12 as RANS_MASK, RANS_UPPER,
+};
+
 const WIN_BYTES: usize = 72;
 const MAX_GROUPS: usize = 6;
 const O1_CTX_MAX: usize = 16;
@@ -17,15 +20,6 @@ const TAG_RAW: u8 = 0xF1;
 const TAG_DENSE: u8 = 0xE0;
 const TAG_GRP_BASE: u8 = 0xE8;
 const TAG_O1_T15: u8 = 0xEF;
-
-// round(65536 * log2(1 + i / 64)) for i = 0..=64
-const LOG2_MANT_Q16: [u16; 65] = [
-    0, 1466, 2909, 4331, 5732, 7112, 8473, 9814, 11136, 12440, 13727, 14996, 16248, 17484, 18704,
-    19909, 21098, 22272, 23433, 24579, 25711, 26830, 27936, 29029, 30109, 31178, 32234, 33279,
-    34312, 35334, 36346, 37346, 38336, 39316, 40286, 41246, 42196, 43137, 44068, 44990, 45904,
-    46809, 47705, 48593, 49472, 50344, 51207, 52063, 52911, 53751, 54584, 55410, 56229, 57040,
-    57845, 58643, 59434, 60219, 60997, 61769, 62534, 63294, 64047, 64794, 65535,
-];
 
 /// Reusable heap-backed scratch workspace for 8-way rANS encoding and decoding.
 pub struct RansScratch {
@@ -45,65 +39,11 @@ impl RansScratch {
     }
 }
 
-/// Encodes `v` as an unsigned LEB128 varint into `out`.
-pub fn encode_varint(mut v: usize, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push(((v & 0x7F) as u8) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-/// Decodes an unsigned LEB128 varint from `wire`, returning `(value, bytes_consumed)`.
-pub fn decode_varint(wire: &[u8]) -> Option<(usize, usize)> {
-    let (mut val, mut shift) = (0usize, 0u32);
-    for (i, &b) in wire.iter().take((usize::BITS / 7 + 1) as usize).enumerate() {
-        let low = (b & 0x7F) as usize;
-        if shift >= usize::BITS || (low.checked_shl(shift)? >> shift) != low { return None; }
-        val |= low << shift;
-        if (b & 0x80) == 0 { return Some((val, i + 1)); }
-        shift += 7;
-    }
-    None
-}
-
 #[inline]
 fn read_varint_at(wire: &[u8], pos: &mut usize) -> Option<usize> {
     let (v, n) = decode_varint(wire.get(*pos..)?)?;
     *pos += n;
     Some(v)
-}
-
-#[inline(always)]
-fn log2_q16(x: u32) -> u32 {
-    if x <= 1 { return 0; }
-    let e = 31 - x.leading_zeros();
-    let norm = x << (31 - e);
-    let idx = ((norm >> 25) & 63) as usize;
-    let (b, nx) = (LOG2_MANT_Q16[idx] as u32, LOG2_MANT_Q16[idx + 1] as u32);
-    (e << 16) + b + (((nx - b) * ((norm >> 17) & 255) + 128) >> 8)
-}
-
-/// Computes order-0 Shannon entropy in Q16 bits/byte (`65536 = 1 bit/byte`), pure integer.
-pub fn shannon_h0_q16(src: &[u8]) -> u32 {
-    if src.is_empty() { return 0; }
-    let (mut counts, q) = ([0u32; 256], src.len() >> 2);
-    let n = if src.len() <= 4096 {
-        for &b in src { counts[b as usize] += 1; }
-        src.len()
-    } else {
-        for off in [0, q, q << 1, q * 3] {
-            for &b in &src[off..off + 1024] { counts[b as usize] += 1; }
-        }
-        4096
-    };
-    let ln = log2_q16(n as u32);
-    let acc: u64 = counts
-        .iter()
-        .filter(|&&c| c > 0)
-        .map(|&c| (c as u64) * ((ln - log2_q16(c)) as u64))
-        .sum();
-    (acc / (n.max(1) as u64)) as u32
 }
 
 struct BitIo<'a> { out: Option<&'a mut Vec<u8>>, src: &'a [u8], pos: usize, acc: u64, bits: u32 }
@@ -131,59 +71,6 @@ impl<'a> BitIo<'a> {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct EncSym { freq: u32, cum: u32, x_max: u32, rcp: u64, rcp_shift: u32 }
-
-fn count_bytes_4way(src: &[u8]) -> [u32; 256] {
-    let (mut c0, mut c1, mut c2, mut c3) = ([0u32; 256], [0u32; 256], [0u32; 256], [0u32; 256]);
-    let mut chunks = src.chunks_exact(4);
-    for ch in &mut chunks {
-        c0[ch[0] as usize] += 1; c1[ch[1] as usize] += 1;
-        c2[ch[2] as usize] += 1; c3[ch[3] as usize] += 1;
-    }
-    for &b in chunks.remainder() { c0[b as usize] += 1; }
-    for i in 0..256 { c0[i] += c1[i] + c2[i] + c3[i]; }
-    c0
-}
-
-fn build_enc_table(freqs: &[u16; 256]) -> [EncSym; 256] {
-    let (mut enc, mut cum) = ([EncSym::default(); 256], 0u32);
-    for (s, &fv) in freqs.iter().enumerate() {
-        let f = fv as u32;
-        if f == 0 { continue; }
-        let rs = 31 + if f == 1 { 0 } else { (f - 1).ilog2() + 1 };
-        enc[s] = EncSym {
-            freq: f, cum, x_max: ((RANS_L >> RANS_BITS) << 16).wrapping_mul(f),
-            rcp: (1u64 << rs).div_ceil(f as u64), rcp_shift: rs,
-        };
-        cum += f;
-    }
-    enc
-}
-
-fn normalize_counts(counts: &[u32; 256]) -> Option<[u16; 256]> {
-    let tot: u64 = counts.iter().map(|&c| c as u64).sum();
-    if tot == 0 { return None; }
-    let shift = 70 + tot.ilog2();
-    let rcp = ((1u128 << shift) + (tot as u128) - 1) / (tot as u128);
-    let (half, mut freqs, mut sum, mut max_s) = ((tot >> 1) as u128, [0u16; 256], 0u32, 0usize);
-    for s in 0..256usize {
-        if counts[s] == 0 { continue; }
-        if counts[s] > counts[max_s] { max_s = s; }
-        let f = ((((counts[s] as u128) * (RANS_M as u128) + half) * rcp) >> shift).max(1) as u16;
-        freqs[s] = f;
-        sum += f as u32;
-    }
-    while sum > RANS_M {
-        let best = (0..256).filter(|&s| freqs[s] > 1).max_by_key(|&s| freqs[s])?;
-        let step = ((sum - RANS_M) as u16).min(freqs[best] - 1);
-        freqs[best] -= step;
-        sum -= step as u32;
-    }
-    if sum < RANS_M { freqs[max_s] += (RANS_M - sum) as u16; }
-    Some(freqs)
-}
-
 fn est_table_bits_q8(counts: &[u32; 256], f: &[u16; 256]) -> u64 {
     let (mut nz, mut sym_q8) = (0usize, 0u64);
     for (&c, &fv) in counts.iter().zip(f.iter()).filter(|(_, &fv)| fv > 0) {
@@ -191,19 +78,6 @@ fn est_table_bits_q8(counts: &[u32; 256], f: &[u16; 256]) -> u64 {
         sym_q8 += (c as u64) * ((((12u32 << 16).saturating_sub(log2_q16(fv as u32)) + 128) >> 8) as u64);
     }
     sym_q8 + ((((if nz <= 32 { nz + 2 } else { 33 }) * 8 + nz * 10) as u64) << 8)
-}
-
-fn fill_decode_lut(lut: &mut [u32], freqs: &[u16; 256]) -> bool {
-    let mut cum = 0usize;
-    for (s, &fv) in freqs.iter().enumerate() {
-        let f = fv as usize;
-        if f == 0 { continue; }
-        if cum + f > RANS_M as usize { return false; }
-        let base = (s as u32) | (((f as u32) - 1) << 20);
-        for off in 0..f { lut[cum + off] = base | ((off as u32) << 8); }
-        cum += f;
-    }
-    cum == RANS_M as usize
 }
 
 fn write_freq_table(freqs: &[u16; 256], out: &mut Vec<u8>) {
@@ -254,16 +128,6 @@ fn read_freq_table(wire: &[u8], pos: &mut usize) -> Option<[u16; 256]> {
     if width > 0 { *pos = br.pos; }
     freqs[syms_buf[u_cnt - 1] as usize] = (RANS_M - sum) as u16;
     Some(freqs)
-}
-
-#[inline(always)]
-fn rans_enc_step(state: u32, enc: &EncSym, stage: &mut [u16; 64], lp: &mut usize) -> u32 {
-    let need = usize::from(state >= enc.x_max);
-    stage[*lp & 63] = state as u16;
-    *lp += need;
-    let x = if need != 0 { state >> 16 } else { state };
-    let q = ((x as u64).wrapping_mul(enc.rcp) >> (enc.rcp_shift & 63)) as u32;
-    q.wrapping_shl(RANS_BITS).wrapping_add(x.wrapping_sub(q.wrapping_mul(enc.freq))).wrapping_add(enc.cum)
 }
 
 #[inline(always)]

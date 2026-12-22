@@ -10,6 +10,7 @@
 use alloc::vec::Vec;
 
 use crate::wire::{crc32_ieee, Error, Result, DEFAULT_MAX_DECODE_BYTES};
+use crate::zrans::{compress_packet as zrans_compress_packet, decompress_packet as zrans_decompress_packet, ZransProfile};
 
 pub use bwt_stride_rt;
 pub use lz_wire_rt;
@@ -17,6 +18,7 @@ pub use o1_rans_rt;
 pub use rans8_rt;
 pub use socket_lz2d_rt;
 pub use video_res_rt;
+pub use zrans_core;
 
 /// Magic header for self-framing `zero-rans` Rattle wrapper packets (`"ZRW1"`).
 pub const MAGIC_RATTLE_WRAPPER: [u8; 4] = *b"ZRW1";
@@ -34,6 +36,7 @@ const TAG_BWT_MTF_RANS: u8 = 5;
 const TAG_STRIDE_LZ: u8 = 6;
 const TAG_LZ2D: u8 = 7;
 const TAG_ADAPTIVE_STREAM: u8 = 8;
+const TAG_ZRANS: u8 = 9;
 
 /// Codec selection for the unified Rattle (`.rt`) wrapper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +70,12 @@ pub enum RattleCodecMode {
         /// Row stride in bytes (must be `>= 1`).
         stride: u32,
     },
-    /// Evaluates core Rattle codecs and selects the strictly smallest lossless frame.
+    /// Standard default `ZRANS` engine backed by the Rattle `zrans_core` entropy kernel.
+    Zrans {
+        /// Speed/ratio profile (`VpnFast` or `MaxRatio`).
+        profile: ZransProfile,
+    },
+    /// Evaluates core Rattle codecs (including `ZRANS`) and selects the strictly smallest lossless frame.
     AutoBest,
 }
 
@@ -152,9 +160,16 @@ fn encode_single_mode(input: &[u8], mode: RattleCodecMode) -> Result<Vec<u8>> {
                 .map_err(|_| Error::CorruptLzStream)?;
             pack_zrw1(TAG_ADAPTIVE_STREAM, input.len(), stride, &enc)
         }
+        RattleCodecMode::Zrans { profile } => {
+            let enc = zrans_compress_packet(input, profile);
+            pack_zrw1(TAG_ZRANS, input.len(), 0, &enc)
+        }
         RattleCodecMode::AutoBest => {
             let mut best = encode_single_mode(input, RattleCodecMode::Raw)?;
             let candidates = [
+                RattleCodecMode::Zrans {
+                    profile: ZransProfile::VpnFast,
+                },
                 RattleCodecMode::Rans8,
                 RattleCodecMode::LzWire,
                 RattleCodecMode::O1Rans,
@@ -255,6 +270,7 @@ pub fn rattle_decompress_with_limit(frame: &[u8], max_output_bytes: usize) -> Re
         TAG_ADAPTIVE_STREAM => {
             socket_lz2d_rt::adaptive_stream_decode(payload).map_err(|_| Error::CorruptLzStream)?
         }
+        TAG_ZRANS => zrans_decompress_packet(payload).ok_or(Error::CorruptState)?,
         _ => return Err(Error::UnsupportedFormat),
     };
 

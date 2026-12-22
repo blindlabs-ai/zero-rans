@@ -1,6 +1,6 @@
 [package]
 name = "zero-rans"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.81"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -14,6 +14,7 @@ categories = ["compression", "encoding", "multimedia::video"]
 zero-cc-native = []
 
 [dependencies]
+zrans_core = { path = "crates/zrans_core" }
 rans8_rt = { path = "crates/rans8" }
 socket_lz2d_rt = { path = "crates/socket_lz2d" }
 lz_wire_rt = { path = "crates/lz_wire" }

@@ -15,8 +15,6 @@
 //!   `rs = 31 + log_ceil`, `rcp = ceil(2^rs / f)` fits strictly in `u32`
 //!   and yields exact `q = floor(x / f)` for all `x < 2^19 * f`.
 
-use std::sync::OnceLock;
-
 pub const RANS_PROB_BITS: u32 = 12;
 pub const RANS_PROB_SCALE: u32 = 4096;
 pub const RANS_L: u32 = 1 << 23;
@@ -121,6 +119,25 @@ fn make_err(code: u32, msg: &str) -> O1Err {
     }
 }
 
+const fn gm_rcp_const(f: u32) -> u32 {
+    let log_ceil = if f <= 1 { 0 } else { (f - 1).ilog2() + 1 };
+    let rs = 31 + log_ceil;
+    let num = (1u64 << rs) + (f as u64) - 1;
+    (num / (f as u64)) as u32
+}
+
+const fn build_recip12_table() -> [u32; 4096] {
+    let mut arr = [0u32; 4096];
+    let mut f = 1usize;
+    while f < 4096 {
+        arr[f] = gm_rcp_const(f as u32);
+        f += 1;
+    }
+    arr
+}
+
+static RECIP12_TABLE: [u32; 4096] = build_recip12_table();
+
 fn gm_rcp(f: u32) -> (u32, u32) {
     let log_ceil = if f <= 1 { 0 } else { (f - 1).ilog2() + 1 };
     let rs = 31 + log_ceil;
@@ -128,15 +145,9 @@ fn gm_rcp(f: u32) -> (u32, u32) {
     (rcp, rs)
 }
 
+#[inline(always)]
 fn recip12_table() -> &'static [u32; 4096] {
-    static TBL: OnceLock<Box<[u32; 4096]>> = OnceLock::new();
-    TBL.get_or_init(|| {
-        let mut arr = Box::new([0u32; 4096]);
-        for f in 1..4096usize {
-            arr[f] = gm_rcp(f as u32).0;
-        }
-        arr
-    })
+    &RECIP12_TABLE
 }
 
 fn encode_varint(mut val: usize, out: &mut Vec<u8>) {

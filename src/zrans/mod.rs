@@ -1,6 +1,8 @@
 #![cfg_attr(not(feature = "zero-cc-native"), forbid(unsafe_code))]
 //! `ZRANS`: lossless VPN packet and stream compression engine (`#![no_std]` + `alloc`, `0` floats).
 
+/// Canonical Rattle (`.rt`) 16-bit word-renorm `ZRANS` entropy backend shared across `zero-rans`.
+pub use zrans_core;
 /// Multi-megabyte BWT block codec with x86 branch filter and dual-rate range coding.
 pub mod bwt_block;
 /// Fast `O(n)` (`<= 16 KiB` strided sample) structural classifier for `MaxRatio` mode.
