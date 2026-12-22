@@ -8,6 +8,6 @@ description = "Canonical Rattle (.rt) 16-bit word-renorm ZRANS entropy core shar
 
 [lib]
 name = "zrans_core"
-path = "src/lib.rt"
+path = "src/lib.rs"
 
 [dependencies]

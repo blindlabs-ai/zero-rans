@@ -8,6 +8,6 @@ description = "Vendored zero-rans-rattle byte filters, LZ77 coder, and ZR01 wire
 
 [lib]
 name = "lz_wire_rt"
-path = "src/lib.rt"
+path = "src/lib.rs"
 
 [dependencies]

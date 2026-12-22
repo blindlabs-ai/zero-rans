@@ -8,6 +8,6 @@ description = "Vendored zero-rans-rattle SA-IS BWT, MTF, Stride-LZ, and Tunnel c
 
 [lib]
 name = "bwt_stride_rt"
-path = "src/lib.rt"
+path = "src/lib.rs"
 
 [dependencies]

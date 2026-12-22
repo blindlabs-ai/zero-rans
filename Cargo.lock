@@ -27,12 +27,8 @@ name = "video_res_rt"
 version = "0.2.1"
 
 [[package]]
-name = "zrans_core"
-version = "0.3.0"
-
-[[package]]
 name = "zero-rans"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bwt_stride_rt",
  "lz_wire_rt",
@@ -42,3 +38,7 @@ dependencies = [
  "video_res_rt",
  "zrans_core",
 ]
+
+[[package]]
+name = "zrans_core"
+version = "0.3.0"

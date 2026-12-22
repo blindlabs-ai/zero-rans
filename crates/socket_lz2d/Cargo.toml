@@ -8,6 +8,6 @@ description = "Vendored zero-rans-rattle 2D Socket LZ (LZ2D) and adaptive stream
 
 [lib]
 name = "socket_lz2d_rt"
-path = "src/lib.rt"
+path = "src/lib.rs"
 
 [dependencies]

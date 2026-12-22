@@ -8,6 +8,6 @@ description = "Vendored zero-rans-rattle 8-way interleaved 12-bit rANS codec (Ra
 
 [lib]
 name = "rans8_rt"
-path = "src/lib.rt"
+path = "src/lib.rs"
 
 [dependencies]

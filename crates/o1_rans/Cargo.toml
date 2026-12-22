@@ -8,6 +8,6 @@ description = "Vendored zero-rans-rattle Order-1 rANS and Order-2 adaptive nibbl
 
 [lib]
 name = "o1_rans_rt"
-path = "src/lib.rt"
+path = "src/lib.rs"
 
 [dependencies]

@@ -88,6 +88,7 @@ extern crate alloc;
 pub mod adaptive_stream;
 pub mod compact_v2;
 pub mod cpu_spec;
+pub mod encrypt_envelope;
 pub mod lz_split;
 pub mod nc_nibble;
 pub mod rans8;
@@ -107,6 +108,10 @@ pub use adaptive_stream::{
 pub use cpu_spec::{
     detect_host_profile, host_tuning_plan, parse_cpu_specs, profile_by_name, CpuProfile, SimdTier,
     ZenTuningPlan, EMBEDDED_AMD_ZEN_SPEC,
+};
+pub use encrypt_envelope::{
+    open_after_decryption, peek_envelope_orig_len, seal_for_encryption, EncryptProfile,
+    PreEncryptCodec, MAGIC_PRE_ENCRYPT,
 };
 pub use lz_split::{
     compress_lz_split, compress_lz_split_with_config, decompress_lz_split,

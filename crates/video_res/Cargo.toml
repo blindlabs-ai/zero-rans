@@ -8,6 +8,6 @@ description = "Vendored zero-rans-rattle spatial/temporal lossless video residua
 
 [lib]
 name = "video_res_rt"
-path = "src/lib.rt"
+path = "src/lib.rs"
 
 [dependencies]
