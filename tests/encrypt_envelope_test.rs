@@ -35,6 +35,7 @@ fn zpe1_all_profiles_padme_and_raw_roundtrip() {
             EncryptProfile::Fast,
             EncryptProfile::Balanced,
             EncryptProfile::MaxRatio,
+            EncryptProfile::FastBwt,
         ] {
             for padme in [false, true] {
                 let env = codec
